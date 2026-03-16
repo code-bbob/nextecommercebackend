@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .models import Product, Comment, Repliess, ProductImage, Rating, Series,Emi, ProductAttribute
+from .models import Product, Comment, Repliess, ProductImage, Rating, Series,Emi, ProductAttribute, Color, Variant
 from django.contrib.auth.models import User
 
 class ReplySerializer(serializers.ModelSerializer):
@@ -77,6 +77,18 @@ class ProductAttributeSerializer(serializers.ModelSerializer):
     class Meta:
         model = ProductAttribute
         fields = ['attribute', 'value']
+
+
+class ColorSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Color
+        fields = ['id', 'name', 'hex']
+
+
+class VariantSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Variant
+        fields = ['id', 'name', 'additional_price']
     
 class GetProductSerializer(serializers.ModelSerializer):
     # comments = CommentSerializer(many=True, read_only=True)
@@ -84,12 +96,14 @@ class GetProductSerializer(serializers.ModelSerializer):
     # brandName = serializers.SerializerMethodField()
     ratings = serializers.SerializerMethodField()
     category = serializers.StringRelatedField()
+    colors = ColorSerializer(many=True, read_only=True)
+    variants = VariantSerializer(many=True, read_only=True)
     # sub_category = serializers.StringRelatedField()
     # attributes = ProductAttributeSerializer(many=True, read_only=True)
     class Meta:
         model = Product
         # fields = '__all__'
-        fields = ['product_id','name','category','price','old_price', 'before_deal_price','in_stock','images','ratings', 'auction', 'auction_start_time', 'base_price']
+        fields = ['product_id','name','category','price','old_price', 'before_deal_price','in_stock','images','ratings', 'colors', 'variants', 'auction', 'auction_start_time', 'base_price']
 
     def get_ratings(self,obj):
         request = self.context.get('request')
@@ -122,6 +136,8 @@ class ProductSerializer(serializers.ModelSerializer):
     category = serializers.StringRelatedField()
     sub_category = serializers.StringRelatedField()
     attributes = ProductAttributeSerializer(many=True, read_only=True)
+    colors = ColorSerializer(many=True, read_only=True)
+    variants = VariantSerializer(many=True, read_only=True)
     class Meta:
         model = Product
         fields = '__all__'

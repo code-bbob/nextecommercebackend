@@ -11,7 +11,7 @@ from rest_framework.permissions import IsAuthenticated
 # Create your views here.
 
 class blogIndex(generics.ListAPIView):
-    queryset = Blog.objects.all()
+    queryset = Blog.objects.all().order_by('-date')
     serializer_class = BlogSerializer
 
 class blogPost(APIView):

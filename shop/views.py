@@ -297,6 +297,8 @@ class CatSearch(generics.ListAPIView):
                 queryset = queryset.filter(price__lte=max_price)
             except (ValueError, TypeError):
                 pass
+        
+        queryset = queryset.order_by('-published_date')
 
         return queryset
 
@@ -386,6 +388,8 @@ class CatBrandSearch(generics.ListAPIView):
                 queryset = queryset.filter(price__lte=max_price)
             except (ValueError, TypeError):
                 pass
+
+        queryset = queryset.order_by('-published_date')
 
         return queryset
     
@@ -657,3 +661,67 @@ class AuctionProductView(generics.ListAPIView):
     
     def get_queryset(self):        
         return Product.objects.filter(auction=True).order_by('auction_start_time')
+
+class BulkAttributeUpdateView(APIView):
+    """
+    Update multiple product attributes at once.
+    
+    POST /api/product-attributes/bulk-update/{product_id}/
+    
+    Expected JSON format:
+    {
+        "attributes": [
+            {"attribute": "CPU", "value": "Intel i5-12th Gen"},
+            {"attribute": "RAM", "value": "8GB DDR4"},
+            {"attribute": "Storage", "value": "512GB SSD"}
+        ]
+    }
+    """
+    def post(self, request, product_id):
+        try:
+            product = Product.objects.get(product_id=product_id)
+        except Product.DoesNotExist:
+            return Response(
+                {'error': f'Product with ID {product_id} not found'},
+                status=status.HTTP_404_NOT_FOUND
+            )
+        
+        attributes_data = request.data.get('attributes', [])
+        
+        if not attributes_data:
+            return Response(
+                {'error': 'No attributes provided'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        try:
+            # Delete existing attributes
+            from shop.models import ProductAttribute
+            ProductAttribute.objects.filter(product=product).delete()
+            
+            # Create new attributes
+            created_count = 0
+            for attr_data in attributes_data:
+                attr_name = attr_data.get('attribute', '').strip()
+                attr_value = attr_data.get('value', '').strip()
+                
+                if attr_name and attr_value:
+                    ProductAttribute.objects.create(
+                        product=product,
+                        attribute=attr_name,
+                        value=attr_value
+                    )
+                    created_count += 1
+            
+            return Response({
+                'success': True,
+                'message': f'Successfully updated {created_count} attributes for product {product_id}',
+                'product_id': product_id,
+                'attributes_updated': created_count
+            }, status=status.HTTP_200_OK)
+        
+        except Exception as e:
+            return Response(
+                {'error': f'Error updating attributes: {str(e)}'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )

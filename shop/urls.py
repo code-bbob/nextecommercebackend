@@ -31,5 +31,5 @@ urlpatterns = [
     path('api/token/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
     path('api/rating/<str:product_id>/',views.RatingView.as_view(), name="rating"),
     path('api/emi/',views.EmiView.as_view(), name="emi"),
-
+    path('api/product-attributes/bulk-update/<int:product_id>/', views.BulkAttributeUpdateView.as_view(), name='bulk_update_attributes'),
 ]

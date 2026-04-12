@@ -67,14 +67,23 @@ class CartSerializer(serializers.ModelSerializer):
     product_id = serializers.CharField(source='product.product_id', read_only=True)
     image = serializers.SerializerMethodField()
     name = serializers.CharField(source='product.name', read_only=True)
+    color_name = serializers.CharField(source='color.name', read_only=True)
+    variant_id = serializers.IntegerField(source='variant.id', read_only=True)
+    variant_name = serializers.CharField(source='variant.name', read_only=True)
 
     class Meta:
         model = Cart
-        fields = ['id','product_id', 'image', 'quantity','name','price','color']
+        fields = ['id','product_id', 'image', 'quantity','name','price','color','color_name','variant_id','variant_name']
 
     def get_image(self, obj):
         request = self.context.get('request')  # Get request from context
-        first_image = obj.product.images.first()  # Get first product image
+        first_image = None
+
+        if obj.color_id:
+            first_image = obj.product.images.filter(color_id=obj.color_id).first()
+
+        if not first_image:
+            first_image = obj.product.images.first()  # Fallback to first product image
         
         if first_image and first_image.image:
             image_url = first_image.image.url

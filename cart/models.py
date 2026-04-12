@@ -66,6 +66,7 @@ class Cart(models.Model):
     user = models.ForeignKey(settings.AUTH_USER_MODEL, related_name='cart', on_delete=models.CASCADE)
     product = models.ForeignKey('shop.Product', related_name='cart', on_delete=models.CASCADE)
     color = models.ForeignKey('shop.Color', related_name='cart', on_delete=models.CASCADE, null=True, blank=True)
+    variant = models.ForeignKey('shop.Variant', related_name='cart', on_delete=models.CASCADE, null=True, blank=True)
     quantity = models.PositiveIntegerField(default=1)  # Default to 1, but can be adjusted
     price = models.PositiveIntegerField(default=0)
 
@@ -73,7 +74,7 @@ class Cart(models.Model):
         return f"{self.quantity} x {self.product}"
 
     class Meta:
-        unique_together = ['user', 'product']
+        unique_together = ['user', 'product', 'color', 'variant']
 
 
 class Coupon(models.Model):

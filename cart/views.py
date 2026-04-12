@@ -7,7 +7,7 @@ from rest_framework.permissions import IsAuthenticated, AllowAny
 import random
 from rest_framework import generics
 from .utils import Util
-from shop.models import Product
+from shop.models import Product, Variant, Color
 import datetime
 from django.core.mail import EmailMultiAlternatives
 from django.utils.html import strip_tags
@@ -111,11 +111,37 @@ class CheckoutAPIView(APIView):
                 for item in cart_items_data:
                     try:
                         product = Product.objects.select_for_update().get(product_id=item.get('product_id'))
-                        frontend_price = item.get('price', 0)
-                        listed_price = product.price
+                        frontend_price = int(item.get('price', 0))
+                        variant_id = item.get('selected_variant_id') or item.get('variant_id')
+                        selected_variant = None
+                        if variant_id:
+                            selected_variant = Variant.objects.filter(id=variant_id, product=product).first()
+                            if not selected_variant:
+                                return Response(
+                                    {
+                                        'detail': 'Invalid variant selected',
+                                        'error': f'Variant {variant_id} is invalid for {product.name}',
+                                        'product_id': item.get('product_id')
+                                    },
+                                    status=status.HTTP_400_BAD_REQUEST
+                                )
+
+                        listed_price = int(product.price + (selected_variant.additional_price if selected_variant else 0))
+
+                        # Backward compatibility: if variant id is missing, infer variant from frontend price
+                        if not selected_variant and frontend_price != listed_price:
+                            inferred_variant = Variant.objects.filter(
+                                product=product,
+                                additional_price=(frontend_price - product.price)
+                            ).first()
+                            if inferred_variant:
+                                selected_variant = inferred_variant
+                                listed_price = int(product.price + selected_variant.additional_price)
+
+                        is_auction_price = bool(item.get('isAuctionPrice', False))
                         
                         # Check if price matches
-                        if frontend_price != listed_price:
+                        if frontend_price != listed_price and not is_auction_price:
                             # Price mismatch detected
                             if product.auction:
                                 # If auction is true, set it to false
@@ -413,6 +439,8 @@ class CartView(APIView):
         """Add a product to the cart"""
         data = request.data  # Extract request data
         product_id = data.get('product_id')  # Get product ID from request
+        color_id = data.get('selected_color_id') or data.get('color')
+        variant_id = data.get('selected_variant_id') or data.get('variant_id')
 
         # Ensure product ID is provided
         if not product_id:
@@ -428,19 +456,40 @@ class CartView(APIView):
         if not product.in_stock:
             return Response({"error": "Product is out of stock"}, status=status.HTTP_400_BAD_REQUEST)
 
+        selected_color = None
+        if color_id:
+            try:
+                selected_color = Color.objects.get(id=color_id, product=product)
+            except Color.DoesNotExist:
+                return Response({"error": "Selected color is invalid for this product"}, status=status.HTTP_400_BAD_REQUEST)
+
+        selected_variant = None
+        if variant_id:
+            try:
+                selected_variant = Variant.objects.get(id=variant_id, product=product)
+            except Variant.DoesNotExist:
+                return Response({"error": "Selected variant is invalid for this product"}, status=status.HTTP_400_BAD_REQUEST)
+
         # Get quantity (default is 1)
         quantity = int(data.get('quantity', 1))
-        price = int(data.get('price', 0))
+        is_auction_price = bool(data.get('isAuctionPrice', False))
+        frontend_price = int(data.get('price', 0))
+        computed_price = int(product.price + (selected_variant.additional_price if selected_variant else 0))
+        price = frontend_price if is_auction_price else computed_price
 
         # Check if the product is already in the cart
         cart_item, created = Cart.objects.get_or_create(
-            user=request.user, product=product,
+            user=request.user,
+            product=product,
+            color=selected_color,
+            variant=selected_variant,
             defaults={'quantity': quantity,'price':price}
         )
 
         # If item exists, update quantity
         if not created:
             cart_item.quantity += quantity
+            cart_item.price = price
             cart_item.save()
 
         return Response({
@@ -451,21 +500,34 @@ class CartView(APIView):
     def patch(self, request):
         """Update a cart item's quantity"""
         data = request.data
+        cart_item_id = data.get('cart_item_id')
         product_id = data.get('product_id')
-        if not product_id:
-            return Response({"error": "Product ID is required"}, status=status.HTTP_400_BAD_REQUEST)
+        color_id = data.get('selected_color_id') or data.get('color')
+        variant_id = data.get('selected_variant_id') or data.get('variant_id')
+        if not cart_item_id and not product_id:
+            return Response({"error": "cart_item_id or product_id is required"}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Fetch the product instance
-        try:
-            product = Product.objects.get(product_id=product_id)
-        except Product.DoesNotExist:
-            return Response({"error": "Product not found"}, status=status.HTTP_404_NOT_FOUND)
+        if cart_item_id:
+            try:
+                cart_item = Cart.objects.get(id=cart_item_id, user=request.user)
+            except Cart.DoesNotExist:
+                return Response({"error": "Item not found in cart"}, status=status.HTTP_404_NOT_FOUND)
+        else:
+            try:
+                product = Product.objects.get(product_id=product_id)
+            except Product.DoesNotExist:
+                return Response({"error": "Product not found"}, status=status.HTTP_404_NOT_FOUND)
 
-        # Get the corresponding cart item
-        try:
-            cart_item = Cart.objects.get(user=request.user, product=product)
-        except Cart.DoesNotExist:
-            return Response({"error": "Item not found in cart"}, status=status.HTTP_404_NOT_FOUND)
+            filters = {'user': request.user, 'product': product}
+            if color_id is not None:
+                filters['color_id'] = color_id
+            if variant_id is not None:
+                filters['variant_id'] = variant_id
+
+            try:
+                cart_item = Cart.objects.get(**filters)
+            except Cart.DoesNotExist:
+                return Response({"error": "Item not found in cart"}, status=status.HTTP_404_NOT_FOUND)
 
         # Get and validate the new quantity
         quantity = data.get('quantity')
@@ -490,20 +552,36 @@ class CartView(APIView):
     def delete(self, request):
         """Remove a product from the cart"""
         data = request.data  # Extract request data
+        cart_item_id = data.get('cart_item_id')
         product_id = data.get('product_id')  # Use product_id consistently
+        color_id = data.get('selected_color_id') or data.get('color')
+        variant_id = data.get('selected_variant_id') or data.get('variant_id')
 
         # Ensure product ID is provided
-        if not product_id:
-            return Response({"error": "Product ID is required"}, status=status.HTTP_400_BAD_REQUEST)
+        if not cart_item_id and not product_id:
+            return Response({"error": "cart_item_id or product_id is required"}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Fetch the product instance
+        if cart_item_id:
+            try:
+                cart_item = Cart.objects.get(id=cart_item_id, user=request.user)
+                cart_item.delete()
+                return Response({"message": "Item removed from cart"}, status=status.HTTP_200_OK)
+            except Cart.DoesNotExist:
+                return Response({"error": "Item not found in cart"}, status=status.HTTP_404_NOT_FOUND)
+
         try:
             product = Product.objects.get(product_id=product_id)
         except Product.DoesNotExist:
             return Response({"error": "Product not found"}, status=status.HTTP_404_NOT_FOUND)
 
+        filters = {'user': request.user, 'product': product}
+        if color_id is not None:
+            filters['color_id'] = color_id
+        if variant_id is not None:
+            filters['variant_id'] = variant_id
+
         try:
-            cart_item = Cart.objects.get(user=request.user, product=product)
+            cart_item = Cart.objects.get(**filters)
             cart_item.delete()
             return Response({"message": "Item removed from cart"}, status=status.HTTP_200_OK)
         except Cart.DoesNotExist:
@@ -534,7 +612,9 @@ class MergeCartView(APIView):
         for item_data in items:
             product_id = item_data.get("product_id")
             quantity = item_data.get("quantity", 1)
-            price = item_data.get("price", 0)
+            color_id = item_data.get('selected_color_id') or item_data.get('color')
+            variant_id = item_data.get('selected_variant_id') or item_data.get('variant_id')
+            is_auction_price = bool(item_data.get('isAuctionPrice', False))
             
             if not product_id:
                 continue  # Skip items without a product_id
@@ -545,15 +625,29 @@ class MergeCartView(APIView):
             except Product.DoesNotExist:
                 continue  # Skip invalid products
 
+            selected_color = None
+            if color_id:
+                selected_color = Color.objects.filter(id=color_id, product=product).first()
+
+            selected_variant = None
+            if variant_id:
+                selected_variant = Variant.objects.filter(id=variant_id, product=product).first()
+
+            computed_price = int(product.price + (selected_variant.additional_price if selected_variant else 0))
+            price = int(item_data.get("price", computed_price)) if is_auction_price else computed_price
+
             # Try to get an existing cart item for this product and user
             cart_item, created = Cart.objects.get_or_create(
                 user=request.user,
                 product=product,
+                color=selected_color,
+                variant=selected_variant,
                 defaults={"quantity": quantity,"price":price}
             )
             if not created:
                 # If the item exists, update its quantity by adding the new quantity
                 cart_item.quantity += quantity
+                cart_item.price = price
                 cart_item.save()
 
             merged_cart_items.append(cart_item)

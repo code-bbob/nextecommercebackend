@@ -114,6 +114,10 @@ class CheckoutAPIView(APIView):
                 for item in cart_items_data:
                     try:
                         product = Product.objects.get(product_id=item.get('product_id'))
+                        color_id = item.get('selected_color_id') or item.get('color')
+                        variant_id = item.get('selected_variant_id') or item.get('variant_id')
+                        selected_color = Color.objects.filter(id=color_id, product=product).first() if color_id else None
+                        selected_variant = Variant.objects.filter(id=variant_id, product=product).first() if variant_id else None
                         
                         # Check if product is in stock
                         if not product.in_stock:
@@ -126,6 +130,8 @@ class CheckoutAPIView(APIView):
                         OrderItem.objects.create(
                             order=order,
                             product=product,
+                            color=selected_color,
+                            variant=selected_variant,
                             quantity=item.get('quantity', 1),
                             price=item.get('price', product.price)  # Store price to allow auction + full price items
                         )

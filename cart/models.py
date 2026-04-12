@@ -28,6 +28,8 @@ class OrderItem(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     order = models.ForeignKey(Order, related_name='order_items', on_delete=models.CASCADE)
     product = models.ForeignKey('shop.Product', related_name='order_items', on_delete=models.CASCADE)
+    color = models.ForeignKey('shop.Color', related_name='order_items', on_delete=models.SET_NULL, null=True, blank=True)
+    variant = models.ForeignKey('shop.Variant', related_name='order_items', on_delete=models.SET_NULL, null=True, blank=True)
     quantity = models.PositiveIntegerField(default=1)  # Default to 1, but can be adjusted
     price = models.PositiveIntegerField(default=0)  # Store price at time of order (auction vs full price)
 

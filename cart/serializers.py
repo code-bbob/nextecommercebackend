@@ -7,11 +7,13 @@ class OrderItemSerializer(serializers.ModelSerializer):
     # product = serializers.PrimaryKeyRelatedField(queryset=Product.objects.all())  # Adjust queryset based on your Product model
     product_name = serializers.CharField(source='product.name', read_only=True)
     product_id = serializers.CharField(source='product.product_id', read_only=True)
+    color_name = serializers.CharField(source='color.name', read_only=True)
+    size_name = serializers.CharField(source='variant.name', read_only=True)
     total_price = serializers.SerializerMethodField()
     
     class Meta:
         model = OrderItem
-        fields = ['id', 'product_name', 'product_id', 'quantity', 'price', 'total_price']
+        fields = ['id', 'product_name', 'product_id', 'color_name', 'size_name', 'quantity', 'price', 'total_price']
     
     def get_total_price(self, obj):
         """Calculate total price for this item (price * quantity)"""
@@ -52,9 +54,19 @@ class OrderSerializer(serializers.ModelSerializer):
             for item in items:
                 product_id = item.get('product_id')
                 quantity = item.get('quantity', 1)
+                color_id = item.get('selected_color_id') or item.get('color')
+                variant_id = item.get('selected_variant_id') or item.get('variant_id')
                 try:
                     product = Product.objects.get(product_id=product_id)
-                    OrderItem.objects.create(product=product, quantity=quantity, order=order)
+                    color = product.colors.filter(id=color_id).first() if color_id else None
+                    variant = product.variants.filter(id=variant_id).first() if variant_id else None
+                    OrderItem.objects.create(
+                        product=product,
+                        color=color,
+                        variant=variant,
+                        quantity=quantity,
+                        order=order,
+                    )
                 except Product.DoesNotExist:
                     continue  # Skip if product doesn't exist
 

@@ -107,64 +107,6 @@ class CheckoutAPIView(APIView):
         try:
             # Use atomic transaction to ensure data consistency
             with transaction.atomic():
-                # First pass: Validate prices and auction status for all items
-                for item in cart_items_data:
-                    try:
-                        product = Product.objects.select_for_update().get(product_id=item.get('product_id'))
-                        frontend_price = int(item.get('price', 0))
-                        variant_id = item.get('selected_variant_id') or item.get('variant_id')
-                        selected_variant = None
-                        if variant_id:
-                            selected_variant = Variant.objects.filter(id=variant_id, product=product).first()
-                            if not selected_variant:
-                                return Response(
-                                    {
-                                        'detail': 'Invalid variant selected',
-                                        'error': f'Variant {variant_id} is invalid for {product.name}',
-                                        'product_id': item.get('product_id')
-                                    },
-                                    status=status.HTTP_400_BAD_REQUEST
-                                )
-
-                        listed_price = int(product.price + (selected_variant.additional_price if selected_variant else 0))
-
-                        # Backward compatibility: if variant id is missing, infer variant from frontend price
-                        if not selected_variant and frontend_price != listed_price:
-                            inferred_variant = Variant.objects.filter(
-                                product=product,
-                                additional_price=(frontend_price - product.price)
-                            ).first()
-                            if inferred_variant:
-                                selected_variant = inferred_variant
-                                listed_price = int(product.price + selected_variant.additional_price)
-
-                        is_auction_price = bool(item.get('isAuctionPrice', False))
-                        
-                        # Check if price matches
-                        if frontend_price != listed_price and not is_auction_price:
-                            # Price mismatch detected
-                            if product.auction:
-                                # If auction is true, set it to false
-                                product.auction = False
-                                product.save()
-                            else:
-                                # If auction is false, cancel the entire checkout
-                                return Response(
-                                    {
-                                        'detail': 'Price mismatch detected',
-                                        'error': f'Product {product.name} price mismatch. Expected {listed_price}, got {frontend_price}',
-                                        'product_id': item.get('product_id'),
-                                        'expected_price': listed_price,
-                                        'received_price': frontend_price
-                                    },
-                                    status=status.HTTP_400_BAD_REQUEST
-                                )
-                    except Product.DoesNotExist:
-                        return Response(
-                            {'detail': f'Product {item.get("product_id")} not found'},
-                            status=status.HTTP_400_BAD_REQUEST
-                        )
-                
                 # Create order
                 order = Order.objects.create(user=user, status='Placed')
                 

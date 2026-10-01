@@ -191,9 +191,15 @@ class PredefinedAttribute(models.Model):
 from django.db.models.signals import post_save
 from django.dispatch import receiver
 
+from . import importstate
+
 @receiver(post_save, sender=Product)
 def create_default_attributes(sender, instance, created, **kwargs):
     if 'loaddata' in sys.argv or 'migrate' in sys.argv:
+        return
+    # An import already carries the attribute rows from the source database, so
+    # creating defaults here as well would duplicate every one of them.
+    if importstate.import_in_progress():
         return
     if created:
         # Get predefined attributes for the product's category

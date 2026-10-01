@@ -174,6 +174,28 @@ MEDIA_URL = 'media/'
 
 AUTH_USER_MODEL = 'userauth.User'
 
+# django-import-export
+# Wrap each import in a transaction and roll it back on the first error.
+IMPORT_EXPORT_USE_TRANSACTIONS = True
+# The admin imports in two POSTs: the first saves the uploaded file and shows a
+# preview, the second reads that file back. TempFolderStorage keeps it in /tmp,
+# which does not survive a container restart or a tmp reaper between the two
+# requests ("No such file or directory"). MediaStorage parks it on the storage
+# backend instead, which is shared by all gunicorn workers and survives a
+# restart. It uses the "import_export" storage below, not public media.
+IMPORT_EXPORT_TMP_STORAGE_CLASS = 'import_export.tmp_storages.MediaStorage'
+# How ProductImage.image is written to an export file:
+#   'url'    - an absolute URL; the importer re-downloads it. Compact, but the
+#              target needs network access and the file has to still be there.
+#   'base64' - a data URI, so the file travels inside the export file. Large,
+#              but self-contained, which is what you want for a real migration.
+IMPORT_EXPORT_IMAGE_MODE = os.environ.get(
+    'IMPORT_EXPORT_IMAGE_MODE', 'url'
+)
+# Safety net for image downloads during import.
+IMPORT_EXPORT_IMAGE_TIMEOUT = 30
+IMPORT_EXPORT_IMAGE_MAX_BYTES = 25 * 1024 * 1024
+
 
 # CORS_ALLOWED_ORIGINS = [
 #     "http://localhost:5173",  
@@ -268,7 +290,7 @@ STORAGES = {
             "custom_domain": os.getenv('AWS_S3_CUSTOM_DOMAIN'),
         }
     },
-    "staticfiles": {
+"staticfiles": {
         "BACKEND": "storages.backends.s3.S3Storage",
         "OPTIONS": {
             "access_key": os.getenv('AWS_ACCESS_KEY_ID'),
@@ -277,7 +299,22 @@ STORAGES = {
             "endpoint_url": os.getenv('AWS_S3_ENDPOINT_URL'),
             "location":'static',
             "default_acl": "public-read",
-            "custom_domain": os.getenv('AWS_S3_CUSTOM_DOMAIN'),
+            "custom_domain": os.getenv('AWS_CUSTOM_DOMAIN'),
+        }
+    },
+    # django-import-export parks the file uploaded on the admin's import form
+    # here until the confirm step reads it back (see
+    # IMPORT_EXPORT_TMP_STORAGE_CLASS). Kept out of "media" on purpose and left
+    # private, so a half-imported spreadsheet is not served to the world.
+    "import_export": {
+        "BACKEND": "storages.backends.s3.S3Storage",
+        "OPTIONS": {
+            "access_key": os.getenv('AWS_ACCESS_KEY_ID'),
+            "secret_key": os.getenv('AWS_SECRET_ACCESS_KEY'),
+            "bucket_name": os.getenv('AWS_STORAGE_BUCKET_NAME'),
+            "endpoint_url": os.getenv('AWS_S3_ENDPOINT_URL'),
+            "location": 'import-export-tmp/',
+            "default_acl": "private",
         }
     },
 }
@@ -298,6 +335,9 @@ CELERY_ACCEPT_CONTENT = ['json']
 CELERY_TASK_SERIALIZER = 'json'
 CELERY_RESULT_SERIALIZER = 'json'
 CELERY_TIMEZONE = 'UTC'
+
+
+
 
 
 

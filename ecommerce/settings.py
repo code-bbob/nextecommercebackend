@@ -299,7 +299,7 @@ STORAGES = {
             "endpoint_url": os.getenv('AWS_S3_ENDPOINT_URL'),
             "location":'static',
             "default_acl": "public-read",
-            "custom_domain": os.getenv('AWS_CUSTOM_DOMAIN'),
+            "custom_domain": os.getenv('AWS_S3_CUSTOM_DOMAIN') or os.getenv('AWS_CUSTOM_DOMAIN'),
         }
     },
     # django-import-export parks the file uploaded on the admin's import form

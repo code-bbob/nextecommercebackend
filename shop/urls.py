@@ -1,6 +1,6 @@
 from django.contrib import admin
 from django.urls import path
-from . import views
+from . import views, admin_api
 from rest_framework_simplejwt.views import (
     TokenObtainPairView,
     TokenRefreshView,
@@ -9,6 +9,14 @@ from rest_framework_simplejwt.views import (
 
 
 urlpatterns = [
+    # Staff catalogue (before api/<slug:id>/ so these paths aren't read as product ids)
+    path('api/admin/products/', admin_api.ProductListView.as_view(), name='admin-products'),
+    path('api/admin/products/options/', admin_api.ProductOptionsView.as_view(), name='admin-product-options'),
+    path('api/admin/products/bulk/', admin_api.ProductBulkView.as_view(), name='admin-products-bulk'),
+    path('api/admin/products/<str:pk>/', admin_api.ProductDetailView.as_view(), name='admin-product'),
+    path('api/admin/products/<str:pk>/duplicate/', admin_api.ProductDuplicateView.as_view(), name='admin-product-duplicate'),
+    path('api/admin/products/<str:pk>/images/', admin_api.ProductImagesView.as_view(), name='admin-product-images'),
+    path('api/admin/products/<str:pk>/images/<int:image_id>/', admin_api.ProductImageDeleteView.as_view(), name='admin-product-image'),
     path('api/', views.GetProduct.as_view(), name='api'),
     path('api/tagged/', views.TaggedProductsView.as_view(), name='tagged_products'),
     path('api/recommendations/', views.RecommendationsView.as_view(), name='recommendations'),

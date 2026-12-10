@@ -73,6 +73,11 @@ class ProductImage(models.Model):
     product = models.ForeignKey(Product, related_name="images", on_delete=models.CASCADE)
     image = models.ImageField(upload_to='shop/images', default='')
     color = models.ForeignKey(Color, on_delete=models.CASCADE, related_name='images', null=True, blank=True)
+    # Photo order in the gallery; the first is the main photo everywhere in the shop
+    position = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ['position', 'id']
     
     def __str__(self):
         return f"Image for {self.product.name} and color {self.color.name if self.color else 'N/A'}"
@@ -195,7 +200,8 @@ from . import importstate
 
 @receiver(post_save, sender=Product)
 def create_default_attributes(sender, instance, created, **kwargs):
-    if 'loaddata' in sys.argv or 'migrate' in sys.argv:
+    # raw is set for fixture loads however loaddata is invoked (also from code, not only the CLI)
+    if kwargs.get('raw') or 'loaddata' in sys.argv or 'migrate' in sys.argv:
         return
     # An import already carries the attribute rows from the source database, so
     # creating defaults here as well would duplicate every one of them.

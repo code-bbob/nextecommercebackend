@@ -3,19 +3,78 @@ from django.conf import settings
 import uuid
 from django.utils import timezone
 class Order(models.Model):
-    STATUS_CHOICES = [
-        ('Pending','Pending'),
-        ('Dispatched','Dispatched'),
-        ('Cancelled','Cancelled'),
-        ('Cleared','Cleared'),
+    PENDING = 'Pending'
+    PLACED = 'Placed'
+    CONFIRMED = 'Confirmed'
+    DISPATCHED = 'Dispatched'
+    OUT_FOR_DELIVERY = 'Out for delivery'
+    DELIVERED = 'Delivered'
+    CLEARED = 'Cleared'  # delivered and paid; kept for orders closed before "Delivered" existed
+    CANCELLED = 'Cancelled'
+    RETURNED = 'Returned'
 
+    STATUS_CHOICES = [
+        (PENDING, 'Pending'),
+        (PLACED, 'Placed'),
+        (CONFIRMED, 'Confirmed'),
+        (DISPATCHED, 'Dispatched'),
+        (OUT_FOR_DELIVERY, 'Out for delivery'),
+        (DELIVERED, 'Delivered'),
+        (CLEARED, 'Cleared'),
+        (CANCELLED, 'Cancelled'),
+        (RETURNED, 'Returned'),
     ]
+    # A customer may cancel on their own only before the store has confirmed the order
+    CUSTOMER_CANCELLABLE = (PENDING, PLACED)
+
     id = models.UUIDField(primary_key=True,default=uuid.uuid4)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, related_name='orders', on_delete=models.CASCADE, null=True, blank=True)
-    status = models.CharField(max_length=10,choices=STATUS_CHOICES,default="Pending")
+    status = models.CharField(max_length=20,choices=STATUS_CHOICES,default=PENDING)
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(default=timezone.now)
     carts = models.ManyToManyField('Cart', related_name='order', blank=True)
+
+    @classmethod
+    def from_db(cls, db, field_names, values):
+        instance = super().from_db(db, field_names, values)
+        if 'status' in field_names:
+            instance._saved_status = instance.status
+        return instance
+
+    @classmethod
+    def normalize_status(cls, value):
+        """Match a status case-insensitively against the choices ('cancelled' -> 'Cancelled'); None if unknown."""
+        wanted = str(value or '').strip().lower()
+        return next((code for code, _ in cls.STATUS_CHOICES if code.lower() == wanted), None)
+
+    def save(self, *args, **kwargs):
+        # Every status change is written to the order's history, so tracking can show when each step happened.
+        # Set `order.status_note` (and `order.status_changed_by`) before saving to attach them to the change.
+        adding = self._state.adding
+        # An order loaded without its status (deferred) can't tell whether it changed: record nothing
+        changed = adding or (hasattr(self, '_saved_status') and self._saved_status != self.status)
+        if changed and not adding:
+            self.updated_at = timezone.now()
+            update_fields = kwargs.get('update_fields')
+            if update_fields is not None:
+                kwargs['update_fields'] = {*update_fields, 'updated_at'}
+        super().save(*args, **kwargs)
+        if changed:
+            OrderStatusUpdate.objects.create(
+                order=self,
+                status=self.status,
+                note=(getattr(self, 'status_note', '') or '')[:255],
+                changed_by=getattr(self, 'status_changed_by', None),
+                created_at=self.created_at if adding else self.updated_at,
+            )
+            self._saved_status = self.status
+            self.status_note = ''
+            self.status_changed_by = None
+
+    @property
+    def number(self):
+        """The short order number shown to customers."""
+        return str(self.id).replace('-', '')[:8].upper()
 
     def order_items_str(self):
         items_list= '\n'.join([str(order_item) for order_item in self.order_items.all()])
@@ -23,6 +82,24 @@ class Order(models.Model):
     def __str__(self):
         user_info = self.user if self.user else "Guest"
         return f"{self.order_items_str()} by {user_info}"
+
+
+class OrderStatusUpdate(models.Model):
+    """One entry in an order's tracking history."""
+    order = models.ForeignKey(Order, related_name='status_updates', on_delete=models.CASCADE)
+    status = models.CharField(max_length=20, choices=Order.STATUS_CHOICES)
+    note = models.CharField(max_length=255, blank=True, default='')
+    location = models.CharField(max_length=100, blank=True, default='')
+    # Staff-only notes stay off the customer's tracking page
+    visible_to_customer = models.BooleanField(default=True)
+    changed_by = models.ForeignKey(settings.AUTH_USER_MODEL, related_name='order_updates', on_delete=models.SET_NULL, null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ['created_at', 'id']
+
+    def __str__(self):
+        return f"{self.order.number}: {self.status}"
 
 class OrderItem(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -92,7 +169,7 @@ class Coupon(models.Model):
     
     def is_valid(self):
         # Ensure the coupon is not expired
-        if self.expiry_date < timezone.now().date():
+        if self.expiry_date and self.expiry_date < timezone.now().date():
             return False
         
         # Ensure the coupon hasn't been used up

@@ -1,3 +1,4 @@
+from rest_framework.permissions import IsAdminUser
 from django.shortcuts import render
 import re
 from urllib.parse import unquote
@@ -663,6 +664,7 @@ class AuctionProductView(generics.ListAPIView):
         return Product.objects.filter(auction=True).order_by('auction_start_time')
 
 class BulkAttributeUpdateView(APIView):
+    permission_classes = [IsAdminUser]  # replaces a product's specs: staff only
     """
     Update multiple product attributes at once.
     

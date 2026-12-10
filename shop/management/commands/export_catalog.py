@@ -2,11 +2,16 @@
 
 from pathlib import Path
 
-from django.core.management.base import BaseCommand, CommandError
+from django.core.management.base import BaseCommand
 
-from shop.catalog import CATALOG, resolve_category, scoped_queryset
+from shop.catalog import CATALOG, scoped_queryset
 
-from ._catalog import available_formats, get_format
+from ._catalog import (
+    available_formats,
+    get_format,
+    resolve_category_or_error,
+    write_file,
+)
 
 
 class Command(BaseCommand):
@@ -41,7 +46,7 @@ class Command(BaseCommand):
         export_format = get_format(options["format"])
         directory = Path(options["dir"])
         directory.mkdir(parents=True, exist_ok=True)
-        category = self._resolve_category(options["category"])
+        category = resolve_category_or_error(options["category"])
 
         for entry in CATALOG:
             queryset = scoped_queryset(entry, category)
@@ -52,7 +57,7 @@ class Command(BaseCommand):
             )
             data = export_format.export_data(dataset)
             path = directory / entry.filename(options["format"])
-            self._write(path, data)
+            write_file(path, data)
             self.stdout.write(
                 self.style.SUCCESS(
                     "%-22s %6d rows -> %s" % (entry.slug, len(dataset), path)
@@ -78,29 +83,3 @@ class Command(BaseCommand):
             "  python manage.py import_catalog --dir %s --category %s"
             % (directory, category.name)
         )
-
-    @staticmethod
-    def _resolve_category(name):
-        if not name:
-            return None
-        from shop.models import Category
-
-        category = resolve_category(name)
-        if category is None:
-            raise CommandError(
-                "No category matches %r. Existing categories: %s"
-                % (
-                    name,
-                    ", ".join(
-                        Category.objects.order_by("name").values_list("name", flat=True)
-                    ),
-                )
-            )
-        return category
-
-    @staticmethod
-    def _write(path, data):
-        if isinstance(data, bytes):
-            path.write_bytes(data)
-        else:
-            path.write_text(data, encoding="utf-8")

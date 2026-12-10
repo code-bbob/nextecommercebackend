@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .models import Order, OrderItem, Delivery, Cart, Payment
+from .models import Order, OrderItem, Delivery, Cart, Payment, OrderStatusUpdate
 from shop.models import Product
 from shop.serializers import ProductSerializer
 
@@ -26,8 +26,15 @@ class DeliverySerializer(serializers.ModelSerializer):
         model = Delivery
         fields = '__all__'
 
+class OrderStatusUpdateSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = OrderStatusUpdate
+        fields = ['status', 'note', 'location', 'created_at']
+
+
 class OrderSerializer(serializers.ModelSerializer):
     order_items = OrderItemSerializer(many=True, read_only=True)
+    status_updates = OrderStatusUpdateSerializer(many=True, read_only=True)
     user_name = serializers.SerializerMethodField()
     delivery = DeliverySerializer(read_only=True)
     items = serializers.ListField(required=False, write_only=True)  # Accept direct items for guest checkout

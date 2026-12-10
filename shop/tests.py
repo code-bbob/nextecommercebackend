@@ -626,9 +626,458 @@ class ProductImageWidgetTest(TestCase):
         self.assertTrue(result.has_errors())
 
 
+class PriceSheetTest(TestCase):
+    """``export_prices`` -> hand edit -> ``import_prices``.
+
+    A price sheet exists to be edited by something that only meant to change
+    numbers, so most of these are about what such a file *cannot* do: it cannot
+    create a row, it cannot reach a column outside the price ones, and it cannot
+    turn a blank cell into a deleted value.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.media_root = Path(tempfile.mkdtemp(prefix="shop-media-"))
+        self.addCleanup(shutil.rmtree, self.media_root, True)
+        # The project stores media on S3; build_catalog() writes an image per
+        # product, so point media at a local directory instead of the bucket.
+        self.override = override_settings(
+            MEDIA_ROOT=self.media_root,
+            STORAGES={
+                "default": {
+                    "BACKEND": "django.core.files.storage.FileSystemStorage"
+                },
+                "staticfiles": {
+                    "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"
+                },
+            },
+        )
+        self.override.enable()
+        self.addCleanup(self.override.disable)
+
+        self.original = build_catalog()
+        self.iphone = self.original["iphone"]
+        self.xps = self.original["xps"]
+        self.price_dir = Path(tempfile.mkdtemp(prefix="shop-prices-"))
+        self.addCleanup(shutil.rmtree, self.price_dir, True)
+
+    def export(self, *extra):
+        call_command(
+            "export_prices", "--dir", str(self.price_dir), "--format", "csv", *extra
+        )
+
+    def import_prices(self, *extra, **kwargs):
+        return call_command(
+            "import_prices", "--dir", str(self.price_dir), *extra, **kwargs
+        )
+
+    def product_sheet(self):
+        return self.price_dir / "product_price.csv"
+
+    def variant_sheet(self):
+        return self.price_dir / "variant_price.csv"
+
+    def edit(self, path, match, **values):
+        """Rewrite one row of a sheet in place, matched on ``match``."""
+        rows = read_csv(path)
+        edited = 0
+        for row in rows:
+            if all(row.get(key) == value for key, value in match.items()):
+                row.update(values)
+                edited += 1
+        self.assertEqual(edited, 1, "no row matched %r in %s" % (match, path.name))
+        write_csv(path, rows)
+
+    def edit_product(self, product, **values):
+        self.edit(self.product_sheet(), {"product_id": product.product_id}, **values)
+
+    def edit_variant(self, product, variant_name, **values):
+        self.edit(
+            self.variant_sheet(),
+            {"product_id": product.product_id, "name": variant_name},
+            **values,
+        )
+
+    def variant(self, product, name):
+        return Variant.objects.get(product=product, name=name)
+
+    # What comes out
+
+    def test_export_writes_one_sheet_per_price_table(self):
+        self.export()
+        self.assertTrue(self.product_sheet().exists())
+        self.assertTrue(self.variant_sheet().exists())
+
+    def test_the_product_sheet_carries_only_key_and_price_columns(self):
+        self.export()
+        with self.product_sheet().open(encoding="utf-8", newline="") as handle:
+            header = next(csv.reader(handle))
+        self.assertEqual(
+            header,
+            [
+                "product_id",
+                "name",
+                "price",
+                "old_price",
+                "before_deal_price",
+                "base_price",
+            ],
+        )
+
+    def test_the_sheets_have_no_id_column_to_get_out_of_step(self):
+        self.export()
+        for sheet in (self.product_sheet(), self.variant_sheet()):
+            with sheet.open(encoding="utf-8", newline="") as handle:
+                header = next(csv.reader(handle))
+            self.assertNotIn("id", header, "%s must not expose an id" % sheet.name)
+
+    def test_export_shows_the_current_price_and_keeps_the_key_exact(self):
+        self.export()
+        rows = {row["product_id"]: row for row in read_csv(self.product_sheet())}
+        self.assertEqual(rows[self.iphone.product_id]["price"], "99900")
+        self.assertEqual(rows[self.iphone.product_id]["old_price"], "109900")
+        self.assertEqual(rows[self.xps.product_id]["price"], "150000")
+
+    def test_a_category_export_limits_both_sheets_to_that_category(self):
+        self.export("--category", "Laptops")
+        self.assertEqual(
+            [row["product_id"] for row in read_csv(self.product_sheet())],
+            [self.xps.product_id],
+        )
+        self.assertEqual(
+            [row["name"] for row in read_csv(self.variant_sheet())], ["16GB/512GB"]
+        )
+
+    # The round trip
+
+    def test_a_new_price_is_written_and_nothing_else_moves(self):
+        self.export()
+        before = Product.objects.get(product_id=self.iphone.product_id)
+        self.edit_product(self.iphone, price="94900")
+        self.import_prices("--only", "product")
+
+        after = Product.objects.get(product_id=self.iphone.product_id)
+        self.assertEqual(after.price, 94900)
+        self.assertEqual(after.old_price, before.old_price)
+        self.assertEqual(after.name, before.name)
+        self.assertEqual(after.description, before.description)
+        self.assertEqual(after.featured, before.featured)
+        self.assertEqual(after.trending, before.trending)
+        self.assertEqual(after.category_id, before.category_id)
+
+    def test_the_optional_price_columns_are_written_when_given(self):
+        self.export()
+        self.edit_product(self.iphone, old_price="119900", base_price="89900")
+        self.import_prices("--only", "product")
+
+        iphone = Product.objects.get(product_id=self.iphone.product_id)
+        self.assertEqual(iphone.old_price, 119900)
+        self.assertEqual(iphone.base_price, 89900)
+
+    def test_a_variant_sheet_moves_the_delta_and_leaves_the_product_price(self):
+        self.export()
+        self.edit_variant(self.xps, "16GB/512GB", additional_price="7500")
+        self.import_prices("--only", "variant")
+
+        self.assertEqual(self.variant(self.xps, "16GB/512GB").additional_price, 7500)
+        self.assertEqual(
+            Product.objects.get(product_id=self.xps.product_id).price, 150000
+        )
+
+    def test_a_round_trip_that_changes_nothing_is_reported_as_unchanged(self):
+        self.export()
+        self.import_prices()
+        out = StringIO()
+        self.import_prices(stdout=out)
+        self.assertIn("No price changed.", out.getvalue())
+        self.assertIn("unchanged", out.getvalue())
+
+    # Guards
+
+    def test_a_blank_optional_cell_leaves_the_value_alone(self):
+        self.export()
+        # What an editor does when it drops a column it was not asked about.
+        rows = read_csv(self.product_sheet())
+        for row in rows:
+            row["old_price"] = ""
+        write_csv(self.product_sheet(), rows)
+        self.edit_product(self.iphone, price="94900")
+        self.import_prices("--only", "product")
+
+        iphone = Product.objects.get(product_id=self.iphone.product_id)
+        self.assertEqual(iphone.price, 94900)
+        self.assertEqual(iphone.old_price, 109900)
+
+    def test_the_name_column_is_context_only_and_is_never_written(self):
+        self.export()
+        self.edit_product(self.iphone, name="iPhone 15 Pro Max", price="94900")
+        self.import_prices("--only", "product")
+
+        iphone = Product.objects.get(product_id=self.iphone.product_id)
+        self.assertEqual(iphone.name, "iPhone 15")
+        self.assertEqual(iphone.price, 94900)
+
+    def test_an_unknown_product_id_is_rejected_instead_of_created(self):
+        self.export()
+        self.edit_product(self.iphone, product_id="iphone-15-pro", price="94900")
+
+        with self.assertRaises(CommandError):
+            self.import_prices()
+        self.assertFalse(Product.objects.filter(product_id="iphone-15-pro").exists())
+        self.assertEqual(Product.objects.get(product_id=self.iphone.product_id).price, 99900)
+
+    def test_an_unknown_variant_name_is_rejected_instead_of_created(self):
+        self.export()
+        self.edit_variant(
+            self.xps, "16GB/512GB", name="32GB/1TB", additional_price="7500"
+        )
+        with self.assertRaises(CommandError):
+            self.import_prices()
+        self.assertFalse(Variant.objects.filter(name="32GB/1TB").exists())
+        self.assertEqual(self.variant(self.xps, "16GB/512GB").additional_price, 5000)
+
+    def test_a_blank_price_is_rejected_rather_than_skipped_silently(self):
+        self.export()
+        self.edit_product(self.iphone, price="")
+        with self.assertRaises(CommandError):
+            self.import_prices("--only", "product")
+        self.assertEqual(Product.objects.get(product_id=self.iphone.product_id).price, 99900)
+
+    def test_a_row_with_no_price_at_all_is_rejected(self):
+        self.export()
+        rows = read_csv(self.product_sheet())
+        for row in rows:
+            row["price"] = ""
+        write_csv(self.product_sheet(), rows)
+        with self.assertRaises(CommandError):
+            self.import_prices("--only", "product")
+
+    def test_a_missing_price_column_is_refused_before_any_row_is_read(self):
+        self.export()
+        rows = read_csv(self.product_sheet())
+        for row in rows:
+            del row["price"]
+        write_csv(self.product_sheet(), rows)
+
+        with self.assertRaises(CommandError) as caught:
+            self.import_prices("--only", "product")
+        self.assertIn("no price column", str(caught.exception))
+
+    def test_an_optional_column_may_be_left_out_of_the_sheet_entirely(self):
+        self.export()
+        rows = read_csv(self.product_sheet())
+        for row in rows:
+            del row["before_deal_price"]
+        write_csv(self.product_sheet(), rows)
+        self.edit_product(self.iphone, price="94900")
+        self.import_prices("--only", "product")
+
+        iphone = Product.objects.get(product_id=self.iphone.product_id)
+        self.assertEqual(iphone.price, 94900)
+        self.assertIsNone(iphone.before_deal_price)
+
+    def test_a_column_the_sheet_never_had_is_ignored(self):
+        self.export()
+        rows = read_csv(self.product_sheet())
+        for row in rows:
+            row["is_available"] = "False"
+        write_csv(self.product_sheet(), rows)
+        self.edit_product(self.iphone, price="94900")
+        self.import_prices("--only", "product")
+
+        self.assertTrue(Product.objects.get(product_id=self.iphone.product_id).is_available)
+
+    def test_two_rows_asking_for_different_prices_are_rejected_as_a_duplicate(self):
+        self.export()
+        rows = read_csv(self.product_sheet())
+        rows[0]["price"] = "94900"
+        rows.append(dict(rows[0], price="1"))
+        write_csv(self.product_sheet(), rows)
+
+        with self.assertRaises(CommandError):
+            self.import_prices("--only", "product")
+        self.assertEqual(
+            Product.objects.get(product_id=rows[0]["product_id"]).price, 99900
+        )
+
+    def test_a_row_that_asks_for_no_change_does_not_block_a_later_row_that_does(self):
+        # A repeated key is only ambiguous when the two rows disagree about what
+        # to write. The first row here asks for the price it already has, so
+        # there is nothing for the second row to conflict with.
+        self.export()
+        rows = read_csv(self.product_sheet())
+        rows[0]["price"] = "99900"
+        rows.append(dict(rows[0], price="94900"))
+        write_csv(self.product_sheet(), rows)
+        self.import_prices("--only", "product")
+
+        self.assertEqual(
+            Product.objects.get(product_id=rows[0]["product_id"]).price, 94900
+        )
+
+    def test_a_negative_price_is_rejected(self):
+        self.export()
+        self.edit_product(self.iphone, price="-100")
+        with self.assertRaises(CommandError):
+            self.import_prices("--only", "product")
+
+    def test_a_fractional_price_is_rejected_because_the_column_is_whole_ruppees(self):
+        self.export()
+        self.edit_product(self.iphone, price="94900.50")
+        with self.assertRaises(CommandError):
+            self.import_prices("--only", "product")
+
+    def test_a_negative_variant_delta_is_allowed(self):
+        self.export()
+        self.edit_variant(self.xps, "16GB/512GB", additional_price="-2000")
+        self.import_prices("--only", "variant")
+        self.assertEqual(self.variant(self.xps, "16GB/512GB").additional_price, -2000)
+
+    # The editors that write the file for us
+
+    def test_currency_and_thousands_separators_are_accepted(self):
+        self.export()
+        self.edit_product(self.iphone, price="Rs 94,900")
+        self.edit_product(self.xps, price="$ 1 49,500.00")
+        self.import_prices("--only", "product")
+
+        self.assertEqual(Product.objects.get(product_id=self.iphone.product_id).price, 94900)
+        self.assertEqual(Product.objects.get(product_id=self.xps.product_id).price, 149500)
+
+    def test_a_cell_that_is_not_a_number_is_reported_on_its_own_row(self):
+        self.export()
+        self.edit_product(self.iphone, price="about ninety thousand")
+        err = StringIO()
+        with self.assertRaises(CommandError):
+            self.import_prices("--only", "product", stderr=err)
+        self.assertIn("is not a number", err.getvalue())
+
+    # Running it
+
+    def test_a_dry_run_reports_every_change_and_writes_nothing(self):
+        self.export()
+        self.edit_product(self.iphone, price="94900")
+        out = StringIO()
+        self.import_prices("--dry-run", stdout=out)
+
+        self.assertIn("94900", out.getvalue())
+        self.assertIn("would change", out.getvalue())
+        self.assertEqual(Product.objects.get(product_id=self.iphone.product_id).price, 99900)
+
+    def test_a_dry_run_still_reports_a_row_it_would_reject(self):
+        self.export()
+        self.edit_product(self.iphone, product_id="not-a-product")
+        err = StringIO()
+        with self.assertRaises(CommandError):
+            self.import_prices("--dry-run", stderr=err)
+        self.assertIn("no product matching", err.getvalue())
+
+    def test_keep_going_applies_the_rows_that_made_sense(self):
+        self.export()
+        self.edit_product(self.iphone, product_id="not-a-product")
+        self.edit_product(self.xps, price="139000")
+        self.import_prices("--keep-going")
+
+        self.assertEqual(Product.objects.get(product_id=self.xps.product_id).price, 139000)
+        self.assertEqual(Product.objects.get(product_id=self.iphone.product_id).price, 99900)
+
+    def test_a_missing_sheet_names_the_command_that_writes_it(self):
+        self.export()
+        self.variant_sheet().unlink()
+        with self.assertRaises(CommandError) as caught:
+            self.import_prices()
+        self.assertIn("export_prices", str(caught.exception))
+
+    def test_only_product_leaves_the_variant_sheet_alone(self):
+        self.export()
+        self.edit_product(self.iphone, price="94900")
+        self.edit_variant(self.xps, "16GB/512GB", additional_price="7500")
+        self.import_prices("--only", "product")
+
+        self.assertEqual(Product.objects.get(product_id=self.iphone.product_id).price, 94900)
+        self.assertEqual(self.variant(self.xps, "16GB/512GB").additional_price, 5000)
+
+    def test_a_price_of_zero_is_a_price_and_not_a_blank(self):
+        Product.objects.filter(product_id=self.iphone.product_id).update(price=0)
+        self.export()
+        self.edit_product(self.iphone, price="94900")
+        self.import_prices("--only", "product")
+        self.assertEqual(Product.objects.get(product_id=self.iphone.product_id).price, 94900)
+
+    def test_a_zero_price_in_the_sheet_is_read_as_zero(self):
+        self.export()
+        self.edit_product(self.iphone, price="0")
+        self.import_prices("--only", "product")
+        self.assertEqual(Product.objects.get(product_id=self.iphone.product_id).price, 0)
+
+
 def _dataset(row):
     import tablib
 
     dataset = tablib.Dataset(headers=list(row))
     dataset.append(list(row.values()))
     return dataset
+
+
+from django.contrib.auth import get_user_model
+from rest_framework.test import APIClient
+from shop.models import Brand, Category, Product, Variant
+
+
+class AdminProductsAPITests(TestCase):
+    def setUp(self):
+        User = get_user_model()
+        self.staff = User.objects.create_user(email='staff@example.com', name='Staff', password='x')
+        self.staff.is_staff = True
+        self.staff.save()
+        self.client = APIClient()
+        self.client.force_authenticate(self.staff)
+        self.cat = Category.objects.create(name='Laptop')
+        self.brand = Brand.objects.create(name='Acer')
+        self.base = '/shop/api/admin/products/'
+
+    def create(self, **extra):
+        body = {'name': 'Acer Aspire 14', 'price': 100000, 'category': self.cat.id, 'brand': self.brand.id, **extra}
+        return self.client.post(self.base, body, format='json')
+
+    def test_needs_staff(self):
+        self.assertEqual(APIClient().get(self.base).status_code, 401)
+
+    def test_create_with_specs_variants_and_new_brand(self):
+        r = self.create(brand=None, brand_name='Lenovo', series_name='IdeaPad',
+                        specs=[{'attribute': 'RAM', 'value': '16GB'}, {'attribute': 'Empty', 'value': ''}],
+                        variants=[{'name': '16/512', 'additional_price': 5000}], old_price=90000)
+        self.assertEqual(r.status_code, 201, r.data)
+        self.assertEqual(r.data['product_id'], 'acer-aspire-14')
+        self.assertEqual([s['attribute'] for s in r.data['specs']], ['RAM'])  # blank rows dropped
+        self.assertEqual(r.data['variants'][0]['additional_price'], 5000)
+        self.assertIsNone(r.data['old_price'])  # a "was" price below the price is meaningless
+        self.assertTrue(Brand.objects.filter(name='Lenovo', category=self.cat).exists())
+
+    def test_rename_keeps_url_and_validation(self):
+        pid = self.create().data['product_id']
+        r = self.client.patch(f'{self.base}{pid}/', {'name': 'Acer Aspire 14 AI'}, format='json')
+        self.assertEqual(r.data['product_id'], pid)
+        self.assertEqual(self.client.patch(f'{self.base}{pid}/', {'price': 'abc'}, format='json').status_code, 400)
+
+    def test_bulk_is_all_or_nothing(self):
+        pid = self.create().data['product_id']
+        r = self.client.post(f'{self.base}bulk/', {'updates': [
+            {'product_id': pid, 'price': 95000, 'in_stock': False}, {'product_id': 'nope', 'price': 1}]}, format='json')
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(Product.objects.get(pk=pid).price, 100000)
+        r = self.client.post(f'{self.base}bulk/', {'updates': [{'product_id': pid, 'price': 95000, 'in_stock': False}]}, format='json')
+        p = Product.objects.get(pk=pid)
+        self.assertEqual((r.data['updated'], p.price, p.in_stock), (1, 95000, False))
+
+    def test_duplicate_and_delete_protection(self):
+        src = self.create(specs=[{'attribute': 'RAM', 'value': '8GB'}]).data['product_id']
+        r = self.client.post(f'{self.base}{src}/duplicate/', {'name': 'Acer Aspire 14 16GB'}, format='json')
+        self.assertEqual((r.status_code, r.data['product_id'], len(r.data['specs'])), (201, 'acer-aspire-14-16gb', 1))
+        from cart.models import Order, OrderItem
+        order = Order.objects.create(status=Order.PLACED)
+        OrderItem.objects.create(order=order, product=Product.objects.get(pk=src), quantity=1, price=1)
+        r2 = self.client.delete(f'{self.base}{src}/')
+        self.assertEqual(r2.status_code, 409)  # in an order: can't delete
+        self.assertTrue(Product.objects.filter(pk=src).exists())
+        self.assertEqual(self.client.delete(f'{self.base}{r.data["product_id"]}/').status_code, 204)

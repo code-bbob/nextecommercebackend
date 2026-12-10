@@ -3,7 +3,7 @@ from rest_framework.response import Response
 from rest_framework import status
 from .models import Order, OrderItem, Cart, Coupon, Delivery
 from .serializers import OrderSerializer, OrderItemSerializer, DeliverySerializer, CartSerializer
-from rest_framework.permissions import IsAuthenticated, AllowAny
+from rest_framework.permissions import IsAuthenticated, AllowAny, IsAdminUser
 import random
 from rest_framework import generics
 from .utils import Util
@@ -14,10 +14,21 @@ from django.utils.html import strip_tags
 from .tasks import send_order_email  # Import the Celery task
 from django.utils import timezone
 from django.db import transaction
+import uuid
+
+from . import notify
+from .delivery import zone_for
+from .pricing import PricingError, coupon_discount, price_items, price_line
 
 
 class OrderAPIView(APIView):
     permission_classes=[AllowAny]
+
+    def get_permissions(self):
+        # Creating orders here skips server-side pricing; customers order through CheckoutAPIView
+        if self.request.method == 'POST':
+            return [IsAdminUser()]
+        return super().get_permissions()
 
     def get(self, request, *args, **kwargs):
         if request.user and request.user.is_superuser:
@@ -103,42 +114,52 @@ class CheckoutAPIView(APIView):
         
         # Get user if authenticated
         user = request.user if request.user and request.user.is_authenticated else None
-        
+
+        # Prices, delivery and discount are worked out here; the browser's figures are only checked against them
+        try:
+            lines = price_items(cart_items_data)
+        except PricingError as e:
+            return Response({'detail': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        zone = zone_for(data.get('city'), data.get('municipality'))
+        subtotal = sum(l['price'] * l['quantity'] for l in lines)
+        coupon = Coupon.objects.filter(code=coupon_used).first() if coupon_used else None
+        discount = coupon_discount(coupon, subtotal, zone['cost'])
+        total = max(0, subtotal + zone['cost'] - discount)
+
+        # If the customer was shown less than this (a price went up, or an auction price wasn't valid),
+        # don't charge more than they agreed to: send back the current prices so they can review them
+        try:
+            shown_total = float(data.get('payment_amount'))
+        except (TypeError, ValueError):
+            shown_total = None
+        if shown_total is not None and total > shown_total + 1:
+            return Response({
+                'detail': 'Some prices have changed since you added these items. Please review your total and place the order again.',
+                'price_changed': True,
+                'total': total,
+                'items': [
+                    {
+                        'product_id': l['product'].product_id,
+                        'selected_color_id': l['color'].id if l['color'] else None,
+                        'selected_variant_id': l['variant'].id if l['variant'] else None,
+                        'quantity': l['quantity'],
+                        'price': l['price'],
+                        'isAuctionPrice': l['is_auction'],
+                    }
+                    for l in lines
+                ],
+            }, status=status.HTTP_409_CONFLICT)
+
         try:
             # Use atomic transaction to ensure data consistency
             with transaction.atomic():
-                # Create order
                 order = Order.objects.create(user=user, status='Placed')
-                
-                # Create order items from cart items
-                for item in cart_items_data:
-                    try:
-                        product = Product.objects.get(product_id=item.get('product_id'))
-                        color_id = item.get('selected_color_id') or item.get('color')
-                        variant_id = item.get('selected_variant_id') or item.get('variant_id')
-                        selected_color = Color.objects.filter(id=color_id, product=product).first() if color_id else None
-                        selected_variant = Variant.objects.filter(id=variant_id, product=product).first() if variant_id else None
-                        
-                        # Check if product is in stock
-                        if not product.in_stock:
-                            order.delete()
-                            return Response(
-                                {'detail': f'Product {product.name} is out of stock'},
-                                status=status.HTTP_400_BAD_REQUEST
-                            )
-                        
-                        OrderItem.objects.create(
-                            order=order,
-                            product=product,
-                            color=selected_color,
-                            variant=selected_variant,
-                            quantity=item.get('quantity', 1),
-                            price=item.get('price', product.price)  # Store price to allow auction + full price items
-                        )
-                    except Product.DoesNotExist:
-                        order.delete()
-                        return Response({'detail': f'Product {item.get("product_id")} not found'}, status=status.HTTP_400_BAD_REQUEST)
-                
+                for l in lines:
+                    OrderItem.objects.create(
+                        order=order, product=l['product'], color=l['color'], variant=l['variant'],
+                        quantity=l['quantity'], price=l['price'],
+                    )
+
                 # Create delivery info
                 delivery_data = {
                     'order': order.id,
@@ -149,16 +170,16 @@ class CheckoutAPIView(APIView):
                     'shipping_address': data.get('shipping_address'),
                     'city': data.get('city'),
                     'municipality': data.get('municipality'),
-                    'payment_method': data.get('payment_method', 'COD'),
+                    'payment_method': 'COD',
                     'shipping_method': data.get('shipping_method'),
-                    'shipping_cost': data.get('shipping_cost', 0),
-                    'subtotal': data.get('subtotal', 0),
-                    'discount': data.get('discount', 0),
-                    'payment_amount': data.get('payment_amount', 0),
+                    'shipping_cost': zone['cost'],
+                    'subtotal': subtotal,
+                    'discount': discount,
+                    'payment_amount': total,
                     'payment_status': 'Pending',
                     'coupon_code': coupon_used,
                 }
-                
+
                 delivery_serializer = DeliverySerializer(data=delivery_data)
                 if not delivery_serializer.is_valid():
                     order.delete()
@@ -177,6 +198,8 @@ class CheckoutAPIView(APIView):
                 # Clear user's cart if authenticated
                 if user:
                     Cart.objects.filter(user=user).delete()
+
+                notify.order_placed(order)  # Telegram alert to staff, sent once saved
                 
             # Return order info with delivery (outside transaction to ensure consistency)
             order_serializer = OrderSerializer(order)
@@ -189,7 +212,8 @@ class CheckoutAPIView(APIView):
             return Response({'detail': str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
 class DeliveryView(APIView):
-    permission_classes = [AllowAny]
+    # Legacy: writes delivery amounts as sent. The storefront uses CheckoutAPIView, so only staff may call this
+    permission_classes = [IsAdminUser]
 
     def post(self, request):
         user = request.user if request.user and request.user.is_authenticated else None
@@ -379,7 +403,13 @@ class CartView(APIView):
 
     def get(self, request):
         """Retrieve all cart items for the authenticated user"""
-        cart_items = Cart.objects.filter(user=request.user)
+        cart_items = list(Cart.objects.filter(user=request.user).select_related('product', 'variant'))
+        # Keep prices current: a price change or an auction that's no longer valid shows up before checkout
+        for item in cart_items:
+            price, _ = price_line(item.product, item.variant, item.price)
+            if price != item.price:
+                item.price = price
+                item.save(update_fields=['price'])
         serializer = CartSerializer(cart_items, many=True, context={'request': request})
         return Response(serializer.data)
 
@@ -421,9 +451,7 @@ class CartView(APIView):
         # Get quantity (default is 1)
         quantity = int(data.get('quantity', 1))
         is_auction_price = bool(data.get('isAuctionPrice', False))
-        frontend_price = int(data.get('price', 0))
-        computed_price = int(product.price + (selected_variant.additional_price if selected_variant else 0))
-        price = frontend_price if is_auction_price else computed_price
+        price, _ = price_line(product, selected_variant, data.get('price') if is_auction_price else None)
 
         # Check if the product is already in the cart
         cart_item, created = Cart.objects.get_or_create(
@@ -581,8 +609,7 @@ class MergeCartView(APIView):
             if variant_id:
                 selected_variant = Variant.objects.filter(id=variant_id, product=product).first()
 
-            computed_price = int(product.price + (selected_variant.additional_price if selected_variant else 0))
-            price = int(item_data.get("price", computed_price)) if is_auction_price else computed_price
+            price, _ = price_line(product, selected_variant, item_data.get("price") if is_auction_price else None)
 
             # Try to get an existing cart item for this product and user
             cart_item, created = Cart.objects.get_or_create(
@@ -623,32 +650,45 @@ class CouponView(APIView):
 
 
 class OrderDetailAPIView(APIView):
-    """Get a specific order by ID"""
-    permission_classes = [AllowAny]
+    """An order in full, for staff. Customers use the tracking endpoints instead."""
+    permission_classes = [IsAuthenticated]
+
+    def get_order(self, request, order_id):
+        order = Order.objects.filter(id=order_id).first() if _is_uuid(order_id) else None
+        if order is None:
+            return None, Response({'detail': 'Order not found'}, status=status.HTTP_404_NOT_FOUND)
+        is_staff = request.user.is_superuser or request.user.is_staff
+        if not is_staff and order.user_id != request.user.pk:
+            return None, Response({'detail': 'Order not found'}, status=status.HTTP_404_NOT_FOUND)
+        return order, None
 
     def get(self, request, order_id):
-        try:
-            order = Order.objects.get(id=order_id)
-            serializer = OrderSerializer(order)
-            return Response(serializer.data)
-        except Order.DoesNotExist:
-            return Response({'detail': 'Order not found'}, status=status.HTTP_404_NOT_FOUND)
-    
-    def patch(self, request, order_id):
-        """Update order status"""
-        try:
-            order = Order.objects.get(id=order_id)
-            data = request.data
-            
-            # Update status if provided
-            if 'status' in data:
-                order.status = data['status']
-            
-            order.save()
-            serializer = OrderSerializer(order)
-            return Response(serializer.data, status=status.HTTP_200_OK)
-        except Order.DoesNotExist:
-            return Response({'detail': 'Order not found'}, status=status.HTTP_404_NOT_FOUND)
-        except Exception as e:
-            return Response({'detail': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        order, error = self.get_order(request, order_id)
+        if error:
+            return error
+        return Response(OrderSerializer(order).data)
 
+    def patch(self, request, order_id):
+        """Update order status (staff only). Accepts an optional `note` shown to the customer in tracking."""
+        if not (request.user.is_superuser or request.user.is_staff):
+            return Response({'detail': 'Only staff can change an order.'}, status=status.HTTP_403_FORBIDDEN)
+        order, error = self.get_order(request, order_id)
+        if error:
+            return error
+
+        if 'status' in request.data:
+            new_status = Order.normalize_status(request.data['status'])
+            if not new_status:
+                return Response({'detail': f"Unknown status '{request.data['status']}'"}, status=status.HTTP_400_BAD_REQUEST)
+            order.status = new_status
+            order.status_note = str(request.data.get('note') or '').strip()
+        order.save()
+        return Response(OrderSerializer(order).data, status=status.HTTP_200_OK)
+
+
+def _is_uuid(value):
+    try:
+        uuid.UUID(str(value))
+        return True
+    except ValueError:
+        return False

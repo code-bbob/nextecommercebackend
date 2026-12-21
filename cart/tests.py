@@ -2,7 +2,7 @@ from django.contrib.auth import get_user_model
 from django.test import TestCase
 from rest_framework.test import APIClient
 
-from shop.models import Product
+from shop.models import Auction, Product
 from .models import Delivery, Order, OrderItem, OrderStatusUpdate
 
 
@@ -298,9 +298,10 @@ class PricingTests(TestCase):
         import datetime
         self.now = timezone.now()
         self.phone = Product.objects.create(name="Phone", price=50000, in_stock=True)
-        # Auction started 10 hours ago: price now 50000 - 500 = 49500, never below 49000
-        self.auction = Product.objects.create(name="Auction phone", price=50000, in_stock=True, auction=True,
-                                              auction_start_time=self.now - datetime.timedelta(hours=10), base_price=49000)
+        # Auction started 10 hours ago falling Rs 50 an hour: price now 50000 - 500 = 49500, never below 49000
+        self.auction = Product.objects.create(name="Auction phone", price=50000, in_stock=True)
+        self.lot = Auction.objects.create(product=self.auction, start_price=50000, floor_price=49000, drop_amount=50,
+                                          drop_hours=1, starts_at=self.now - datetime.timedelta(hours=10))
 
     def order(self, items, shown, coupon=None):
         return APIClient().post("/cart/api/checkout/", {
@@ -315,25 +316,31 @@ class PricingTests(TestCase):
         self.assertEqual(res.json()["items"][0]["price"], 50000)
         self.assertEqual(Order.objects.count(), 0)
 
-    def test_valid_auction_price_is_honoured_once(self):
+    def test_auction_price_is_charged_once_and_sells_the_auction(self):
+        # The browser's price is ignored: the server charges what the auction is at now, for one unit only
         res = self.order([{"product_id": self.auction.product_id, "quantity": 2, "price": 49600, "isAuctionPrice": True}],
                          shown=49600 + 50000 + 100)
         self.assertEqual(res.status_code, 201, res.content)
-        items = sorted(OrderItem.objects.filter(order_id=res.json()["id"]).values_list("price", "quantity"))
-        self.assertEqual(items, [(49600, 1), (50000, 1)])
+        items = sorted(OrderItem.objects.filter(order_id=res.json()["id"]).values_list("price", "quantity", "auction"))
+        self.assertEqual(items, [(49500, 1, self.lot.pk), (50000, 1, None)])
+        self.lot.refresh_from_db()
+        self.assertEqual((self.lot.status, self.lot.sold_price), (Auction.SOLD, 49500))
+        self.assertIsNotNone(self.lot.sold_at)
 
-    def test_auction_price_below_the_current_price_is_refused(self):
+    def test_client_auction_price_is_ignored(self):
         res = self.order([{"product_id": self.auction.product_id, "quantity": 1, "price": 49000, "isAuctionPrice": True}],
                          shown=49100)
         self.assertEqual(res.status_code, 409)
-        self.assertEqual(res.json()["items"][0]["price"], 50000)
+        self.assertEqual(res.json()["items"][0]["price"], 49500)
+        self.assertEqual(Auction.objects.get().status, Auction.ACTIVE)
 
     def test_auction_rule(self):
-        from cart.pricing import auction_price
+        from cart.pricing import price_line
         import datetime
-        self.assertEqual(auction_price(self.auction, self.now), 49500)
-        self.assertEqual(auction_price(self.auction, self.now + datetime.timedelta(days=5)), 49000)  # floor
-        self.assertIsNone(auction_price(self.phone, self.now))
+        self.assertEqual(price_line(self.auction, None, True, self.now), (49500, self.lot))
+        self.assertEqual(price_line(self.auction, None, True, self.now + datetime.timedelta(days=5))[0], 49000)  # floor
+        self.assertEqual(price_line(self.auction, None, False, self.now), (50000, None))
+        self.assertEqual(price_line(self.phone, None, True, self.now), (50000, None))
 
     def test_bad_quantity(self):
         for q in (0, -3, 1000, "x"):
@@ -413,3 +420,234 @@ class TelegramAlertTests(TestCase):
     def test_money_format(self):
         from cart.notify import rs
         self.assertEqual([rs(999), rs(1000), rs(195167), rs(12345678)], ["Rs 999", "Rs 1,000", "Rs 1,95,167", "Rs 1,23,45,678"])
+
+
+class BundleTests(TestCase):
+    """A full set of a bundle's products in the cart gets the bundle saving at checkout; anything less doesn't."""
+
+    def setUp(self):
+        from shop.models import Bundle, BundleItem
+        self.watch = Product.objects.create(name="Watch", price=15000, in_stock=True)
+        self.bank = Product.objects.create(name="Power bank", price=3000, in_stock=True)
+        self.phones = Product.objects.create(name="Headphones", price=4500, in_stock=True)
+        self.kit = Bundle.objects.create(slug="kit", name="Kit", price=20000)  # 22500 separately: saves 2500
+        for p in (self.watch, self.bank, self.phones):
+            BundleItem.objects.create(bundle=self.kit, product=p)
+
+    def line(self, p, q=1, **extra):
+        return {"product_id": p.product_id, "quantity": q, "price": p.price, **extra}
+
+    def order(self, items, shown=10**9, coupon=None):
+        return PricingTests.order(self, items, shown, coupon)
+
+    def test_full_set_gets_the_saving(self):
+        res = self.order([self.line(self.watch), self.line(self.bank), self.line(self.phones)], shown=22500 + 100 - 2500)
+        self.assertEqual(res.status_code, 201, res.content)
+        d = Delivery.objects.get(order_id=res.json()["id"])
+        self.assertEqual((d.subtotal, d.bundle_discount, d.payment_amount), (22500, 2500, 20100))
+
+    def test_partial_set_gets_nothing(self):
+        res = self.order([self.line(self.watch), self.line(self.bank)])
+        d = Delivery.objects.get(order_id=res.json()["id"])
+        self.assertEqual((d.bundle_discount, d.payment_amount), (0, 18100))
+
+    def test_sets_are_counted_whole(self):
+        from cart.pricing import bundle_savings
+        counts = {self.watch.pk: 2, self.bank.pk: 3, self.phones.pk: 1}
+        self.assertEqual(bundle_savings(counts)[0], 2500)  # one set; the spare units don't make a second
+        counts[self.phones.pk] = 2
+        self.assertEqual(bundle_savings(counts)[0], 5000)
+
+    def test_inactive_or_sold_out_bundle_gives_nothing(self):
+        from cart.pricing import bundle_savings
+        counts = {self.watch.pk: 1, self.bank.pk: 1, self.phones.pk: 1}
+        self.bank.in_stock = False
+        self.bank.save()
+        self.assertEqual(bundle_savings(counts)[0], 0)
+        self.bank.in_stock = True
+        self.bank.save()
+        self.kit.active = False
+        self.kit.save()
+        self.assertEqual(bundle_savings(counts)[0], 0)
+
+    def test_saving_follows_price_changes(self):
+        self.watch.price = 16000
+        self.watch.save()
+        res = self.order([self.line(self.watch), self.line(self.bank), self.line(self.phones)])
+        self.assertEqual(Delivery.objects.get(order_id=res.json()["id"]).bundle_discount, 3500)
+
+    def test_coupon_still_applies_on_top(self):
+        from cart.models import Coupon
+        Coupon.objects.create(code="TEN", percentage=10, usage_limit=5)
+        res = self.order([self.line(self.watch), self.line(self.bank), self.line(self.phones)], coupon="TEN")
+        d = Delivery.objects.get(order_id=res.json()["id"])
+        # The coupon is worked out as before (10% of subtotal + delivery), then both come off
+        self.assertEqual((d.discount, d.bundle_discount, d.payment_amount), (2260, 2500, 22600 - 2260 - 2500))
+
+    def test_bundle_endpoints(self):
+        c = APIClient()
+        listed = c.get("/shop/api/bundles/").json()
+        self.assertEqual([(b["slug"], b["list_price"], b["saving"], b["saving_percent"]) for b in listed], [("kit", 22500, 2500, 11)])
+        self.assertEqual(c.get("/shop/api/bundles/kit/").json()["price"], 20000)
+        self.assertEqual(c.get("/shop/api/bundles/nope/").status_code, 404)
+        quote = c.post("/shop/api/bundles/quote/", {"items": [
+            self.line(self.watch), self.line(self.bank), self.line(self.phones), {"product_id": "missing", "quantity": 1},
+        ]}, format="json").json()
+        self.assertEqual((quote["saving"], quote["bundles"][0]["sets"]), (2500, 1))
+        # Auction units don't count towards a set
+        quote = c.post("/shop/api/bundles/quote/", {"items": [
+            self.line(self.watch, isAuctionPrice=True), self.line(self.bank), self.line(self.phones),
+        ]}, format="json").json()
+        self.assertEqual(quote["saving"], 0)
+
+
+class AuctionTests(TestCase):
+    """Falling-price auctions: the price rule, the first order wins, and the page's endpoints."""
+
+    def setUp(self):
+        import datetime
+        from django.utils import timezone
+        self.td = datetime.timedelta
+        self.now = timezone.now()
+        self.product = Product.objects.create(name="Camera", price=60000, in_stock=True)
+        # Falls Rs 1000 every 4 hours (Rs 250 an hour) from 60000 to 55000, which it reaches after 20 hours
+        self.lot = Auction.objects.create(product=self.product, floor_price=55000, drop_amount=1000, drop_hours=4,
+                                          starts_at=self.now - self.td(hours=2))
+
+    def order(self, shown=10**9, auction=True):
+        return APIClient().post("/cart/api/checkout/", {
+            "items": [{"product_id": self.product.product_id, "quantity": 1, "price": 1, "isAuctionPrice": auction}],
+            "phone_number": "9812345678", "first_name": "A", "last_name": "B", "shipping_address": "x",
+            "city": "Kathmandu", "shipping_method": "standard", "payment_amount": shown,
+        }, format="json")
+
+    def test_price_falls_to_the_paisa_and_stops_at_the_floor(self):
+        from decimal import Decimal
+        start = self.lot.starts_at
+        self.assertEqual(self.lot.start_price, 60000)  # blank start price is the product's
+        self.assertEqual(self.lot.exact_price(start - self.td(hours=1)), Decimal("60000.00"))  # not started yet
+        self.assertEqual(self.lot.exact_price(start + self.td(hours=1)), Decimal("59750.00"))
+        # 1 second: Rs 250 / 3600 = 0.069444..: shown rounded down, charged rounded up
+        self.assertEqual(self.lot.exact_price(start + self.td(seconds=1)), Decimal("59999.93"))
+        self.assertEqual(self.lot.charge_price(start + self.td(seconds=1)), 60000)
+        self.assertEqual(self.lot.charge_price(start + self.td(seconds=15)), 59999)  # 59998.958..
+        self.assertEqual(self.lot.exact_price(start + self.td(days=30)), Decimal("55000.00"))
+        self.assertEqual(self.lot.charge_price(start + self.td(days=30)), 55000)
+
+    def test_states(self):
+        start = self.lot.starts_at
+        self.assertEqual(self.lot.state(start - self.td(seconds=1)), "scheduled")
+        self.assertEqual(self.lot.state(start + self.td(days=30)), "live")  # no end time: waits at the floor
+        self.lot.ends_at = start + self.td(hours=3)
+        self.assertEqual(self.lot.state(start + self.td(hours=3)), "ended")
+        self.lot.status = Auction.SOLD
+        self.assertEqual(self.lot.state(start), "sold")
+
+    def test_first_order_wins_the_second_is_told(self):
+        first = self.order()
+        self.assertEqual(first.status_code, 201, first.content)
+        second = self.order()
+        self.assertEqual(second.status_code, 409)
+        body = second.json()
+        self.assertEqual(body["auction_lost"], ["Camera"])
+        self.assertIn("someone else bought it", body["detail"])
+        self.assertEqual((body["items"][0]["price"], body["items"][0]["isAuctionPrice"]), (60000, False))
+        self.assertEqual(Order.objects.count(), 1)
+        # Ordering it at full price is still fine
+        self.assertEqual(self.order(auction=False).status_code, 201)
+
+    def test_ended_scheduled_or_cancelled_auctions_cannot_be_bought(self):
+        for change in ({"ends_at": self.now - self.td(minutes=1)}, {"starts_at": self.now + self.td(hours=1)},
+                       {"status": Auction.CANCELLED}):
+            reset = {"starts_at": self.now - self.td(hours=2), "ends_at": None, "status": Auction.ACTIVE}
+            Auction.objects.filter(pk=self.lot.pk).update(**{**reset, **change})
+            res = self.order()
+            self.assertEqual(res.status_code, 409, change)
+            self.assertEqual(res.json()["auction_lost"], ["Camera"])
+        self.assertEqual(Order.objects.count(), 0)
+
+    def test_only_one_unfinished_auction_per_product(self):
+        from django.core.exceptions import ValidationError
+        another = Auction(product=self.product, floor_price=50000, drop_amount=10, drop_hours=1)
+        with self.assertRaises(ValidationError):
+            another.full_clean()
+        self.lot.status = Auction.SOLD
+        self.lot.save()
+        another.full_clean()  # once the first is sold, a new one can start
+        with self.assertRaises(ValidationError):
+            Auction(product=self.product, floor_price=70000, drop_amount=10, drop_hours=1,
+                    status=Auction.CANCELLED).full_clean()  # floor above the start price
+
+    def test_price_rule_is_fixed_once_started(self):
+        from decimal import Decimal
+        from django.core.exceptions import ValidationError
+        self.lot.drop_amount = 500
+        with self.assertRaises(ValidationError):
+            self.lot.full_clean()
+        self.lot.refresh_from_db()
+        self.lot.floor_price = 56000  # raising the floor could lift the price
+        with self.assertRaises(ValidationError):
+            self.lot.full_clean()
+        self.lot.floor_price = 50000
+        self.lot.ends_at = self.now + self.td(days=1)
+        self.lot.full_clean()  # lowering the floor or setting an end is fine
+        upcoming = Auction.objects.create(product=Product.objects.create(name="Mic", price=900, in_stock=True),
+                                          floor_price=500, drop_amount=10, drop_hours=1,
+                                          starts_at=self.now + self.td(hours=1))
+        upcoming.drop_hours = Decimal("2")
+        upcoming.full_clean()  # not started: anything can change
+
+    def test_list_and_status_endpoints(self):
+        sold = Product.objects.create(name="Old lens", price=1000, in_stock=True)
+        Auction.objects.create(product=sold, floor_price=500, drop_amount=10, drop_hours=1, status=Auction.SOLD,
+                               starts_at=self.now - self.td(days=3), sold_at=self.now - self.td(days=2), sold_price=600)
+        c = APIClient()
+        body = c.get("/shop/api/auction/").json()
+        self.assertIn("server_now", body)
+        self.assertEqual(len(body["results"]), 1)  # sold more than a day ago: not on show
+        a = body["results"][0]
+        self.assertEqual((a["state"], a["start_price"], a["floor_price"], a["drop_amount"], a["drop_hours"]),
+                         ("live", 60000, 55000, 1000, 4.0))
+        self.assertEqual(a["product"]["product_id"], self.product.product_id)
+        self.assertTrue("59499" <= a["price_now"] <= "59500.00")  # Rs 500 below the start two hours in
+        self.order()
+        status_body = c.get("/shop/api/auction/status/").json()
+        self.assertEqual(status_body["auctions"][0]["state"], "sold")
+        self.assertEqual(status_body["auctions"][0]["sold_price"], 59500)
+
+
+class AuctionCartTests(TestCase):
+    """A logged-in cart keeps the auction unit on its own line, priced live, and lets it go when the auction is over."""
+
+    def setUp(self):
+        import datetime
+        from django.utils import timezone
+        from .models import Cart
+        self.Cart = Cart
+        self.user = get_user_model().objects.create_user(email="buyer@example.com", password="pw12345678", name="B")
+        self.client = APIClient()
+        self.client.force_authenticate(self.user)
+        self.product = Product.objects.create(name="Drone", price=40000, in_stock=True)
+        self.lot = Auction.objects.create(product=self.product, floor_price=30000, drop_amount=100, drop_hours=1,
+                                          starts_at=timezone.now() - datetime.timedelta(hours=10))
+
+    def add(self, auction, quantity=1):
+        return self.client.post("/cart/api/cart/", {"product_id": self.product.product_id, "quantity": quantity,
+                                                    "price": 1, "isAuctionPrice": auction}, format="json")
+
+    def test_auction_unit_gets_its_own_line(self):
+        self.assertEqual(self.add(True, quantity=2).status_code, 201)
+        self.add(False)
+        lines = sorted(self.client.get("/cart/api/cart/").json(), key=lambda l: l["isAuctionPrice"])
+        self.assertEqual([(l["isAuctionPrice"], l["quantity"], l["price"]) for l in lines],
+                         [(False, 2, 40000), (True, 1, 39000)])
+        self.assertEqual(self.client.patch("/cart/api/cart/", {"product_id": self.product.product_id,
+                                                               "isAuctionPrice": True, "quantity": 2},
+                                           format="json").status_code, 400)
+
+    def test_line_falls_back_to_full_price_when_the_auction_is_over(self):
+        self.add(True)
+        self.add(False)
+        Auction.objects.filter(pk=self.lot.pk).update(status=Auction.SOLD)
+        lines = self.client.get("/cart/api/cart/").json()
+        self.assertEqual([(l["isAuctionPrice"], l["quantity"], l["price"]) for l in lines], [(False, 2, 40000)])

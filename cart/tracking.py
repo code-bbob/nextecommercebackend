@@ -210,6 +210,7 @@ def serialize_tracking(order, request):
             'subtotal': delivery.subtotal or 0,
             'shipping': delivery.shipping_cost or 0,
             'discount': delivery.discount or 0,
+            'bundle_discount': delivery.bundle_discount or 0,
             'total': delivery.payment_amount or 0,
         }
 

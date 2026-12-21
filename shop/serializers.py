@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .models import Product, Comment, Repliess, ProductImage, Rating, Series,Emi, ProductAttribute, Color, Variant
+from .models import Auction, Product, Comment, Repliess, ProductImage, Rating, Series,Emi, ProductAttribute, Color, Variant
 from django.contrib.auth.models import User
 
 class ReplySerializer(serializers.ModelSerializer):
@@ -103,7 +103,7 @@ class GetProductSerializer(serializers.ModelSerializer):
     class Meta:
         model = Product
         # fields = '__all__'
-        fields = ['product_id','name','category','price','old_price', 'before_deal_price','in_stock','images','ratings', 'colors', 'variants', 'auction', 'auction_start_time', 'base_price']
+        fields = ['product_id','name','category','price','old_price', 'before_deal_price','in_stock','images','ratings', 'colors', 'variants']
 
     def get_ratings(self,obj):
         request = self.context.get('request')
@@ -174,3 +174,32 @@ class EmiSerializer(serializers.ModelSerializer):
     class Meta:
         model = Emi
         fields = '__all__'
+
+class AuctionSerializer(serializers.ModelSerializer):
+    """An auction with what the page needs to run its price itself: the rule's numbers and the server's clock (sent
+    beside the list as server_now). `price_now` is the price when this was sent, to the paisa."""
+    product = serializers.SerializerMethodField()
+    state = serializers.SerializerMethodField()
+    price_now = serializers.SerializerMethodField()
+    drop_hours = serializers.FloatField()
+
+    class Meta:
+        model = Auction
+        fields = ['id', 'product', 'state', 'start_price', 'floor_price', 'drop_amount', 'drop_hours', 'starts_at',
+                  'ends_at', 'price_now', 'sold_at', 'sold_price']
+
+    def _now(self):
+        return self.context.get('now')
+
+    def get_state(self, obj):
+        return obj.state(self._now())
+
+    def get_price_now(self, obj):
+        return str(obj.exact_price(self._now()))
+
+    def get_product(self, obj):
+        p = obj.product
+        first = p.images.first()
+        image = ProductImageSerializer(first, context=self.context).data.get('image') if first else None
+        return {'product_id': p.product_id, 'name': p.name, 'price': p.price, 'old_price': p.old_price,
+                'in_stock': p.in_stock, 'image': image}

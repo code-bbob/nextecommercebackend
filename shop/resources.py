@@ -309,7 +309,6 @@ class ProductResource(CatalogResource):
             "price",
             "old_price",
             "before_deal_price",
-            "base_price",
             "emi",
             "deal",
             "description",
@@ -321,8 +320,6 @@ class ProductResource(CatalogResource):
             "trending",
             "best_seller",
             "featured",
-            "auction",
-            "auction_start_time",
         )
         export_order = fields
         # ``id`` is the slug itself, so ordering starts at product_id.

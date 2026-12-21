@@ -1,6 +1,6 @@
 from django.contrib import admin
 from django.urls import path
-from . import views, admin_api
+from . import views, admin_api, admin_bundles, bundles
 from rest_framework_simplejwt.views import (
     TokenObtainPairView,
     TokenRefreshView,
@@ -9,6 +9,12 @@ from rest_framework_simplejwt.views import (
 
 
 urlpatterns = [
+    path('api/admin/bundles/', admin_bundles.BundleListView.as_view(), name='admin-bundles'),
+    path('api/admin/bundles/<int:pk>/', admin_bundles.BundleDetailView.as_view(), name='admin-bundle'),
+    # Bundles (before api/<slug:id>/ so "bundles" isn't read as a product id)
+    path('api/bundles/', bundles.BundleListView.as_view(), name='bundles'),
+    path('api/bundles/quote/', bundles.BundleQuoteView.as_view(), name='bundle-quote'),
+    path('api/bundles/<slug:slug>/', bundles.BundleDetailView.as_view(), name='bundle'),
     # Staff catalogue (before api/<slug:id>/ so these paths aren't read as product ids)
     path('api/admin/products/', admin_api.ProductListView.as_view(), name='admin-products'),
     path('api/admin/products/options/', admin_api.ProductOptionsView.as_view(), name='admin-product-options'),
@@ -25,7 +31,8 @@ urlpatterns = [
     path('api/navcat/', views.NavCatView.as_view(), name='navcat'),
     path('api/search/', views.ApiSearch.as_view(), name='search'),
     path('api/visits/', views.VisitView.as_view(), name='visits'),
-    path('api/auction/', views.AuctionProductView.as_view(), name='auction'),
+    path('api/auction/', views.AuctionListView.as_view(), name='auction'),
+    path('api/auction/status/', views.AuctionStatusView.as_view(), name='auction-status'),
     path('api/<slug:id>/', views.ProductSearch.as_view(), name='about_product'),
     path('api/catsearch/<str:name>/', views.CatSearch.as_view(), name='catsearch'),
     path('api/catsearch/<str:catname>/brand/<str:brandname>/', views.CatBrandSearch.as_view(), name='catbrandsearch'),

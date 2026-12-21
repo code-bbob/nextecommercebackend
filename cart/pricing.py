@@ -1,17 +1,16 @@
 """What things cost, decided on the server. The browser's prices are only claims, checked against these.
 
-Auction: from `auction_start_time` the price falls by AUCTION_DECAY_PER_HOUR an hour from the product's price, never
-below `base_price` (the same rule the auction page shows). One unit per product per order can have the auction price.
-Because the price only ever falls, a price the customer locked in earlier is never below the current one, so a
-claimed auction price is accepted when it lies between the current auction price and the full price.
+Auction: a line asking for the auction price (`isAuctionPrice`) gets the product's live Auction's `charge_price`
+at that moment, plus the variant's extra; the price the browser sends for it is ignored. One unit per product per
+order can have it. Because the price only ever falls, it is never above what the customer was shown. At checkout
+the auction row is locked, so only the first order placed gets it; the order then marks it sold.
 """
-import math
 
+from django.db.models import Q
 from django.utils import timezone
 
-from shop.models import Color, Product, Variant
+from shop.models import Auction, Color, Product, Variant
 
-AUCTION_DECAY_PER_HOUR = 50
 MAX_QUANTITY = 50
 
 
@@ -23,33 +22,26 @@ def full_price(product, variant=None):
     return int(product.price + (variant.additional_price if variant else 0))
 
 
-def auction_price(product, now=None):
-    """The lowest price the auction allows right now, or None when the product isn't in an auction that has begun."""
-    if not product.auction or not product.auction_start_time:
-        return None
+def live_auction(product, now=None, lock=False):
+    """The product's auction that is live at `now`, or None. With lock, its row stays locked until the transaction ends."""
     now = now or timezone.now()
-    hours = (now - product.auction_start_time).total_seconds() / 3600
-    if hours < 0:
-        return None
-    price = product.price - math.floor(hours * AUCTION_DECAY_PER_HOUR)
-    if product.base_price and price < product.base_price:
-        price = product.base_price
-    return int(math.floor(price))
+    qs = (Auction.objects.filter(product=product, status=Auction.ACTIVE, starts_at__lte=now)
+          .filter(Q(ends_at__isnull=True) | Q(ends_at__gt=now)).order_by('starts_at'))
+    if lock:
+        qs = qs.select_for_update()
+    return qs.first()
 
 
-def price_line(product, variant=None, claimed=None, now=None):
-    """(unit price, is_auction) for one unit. A claimed price below full is honoured only within the auction's range."""
+def price_line(product, variant=None, auction=False, now=None, lock=False):
+    """(unit price, Auction or None) for one unit. Asking for the auction gets its price only while it is live."""
     full = full_price(product, variant)
-    floor = auction_price(product, now)
-    if floor is not None and claimed is not None:
-        try:
-            claimed = int(float(claimed))
-        except (TypeError, ValueError):
-            claimed = None
-        extra = int(variant.additional_price) if variant else 0
-        if claimed is not None and floor + extra <= claimed < full:
-            return claimed, True
-    return full, False
+    if auction:
+        live = live_auction(product, now, lock)
+        if live:
+            unit = live.charge_price(now) + (int(variant.additional_price) if variant else 0)
+            if unit < full:
+                return unit, live
+    return full, None
 
 
 def _quantity(value):
@@ -62,9 +54,10 @@ def _quantity(value):
     return q
 
 
-def price_items(items, now=None):
+def price_items(items, now=None, lock=False):
     """Price checkout lines. Returns a list of dicts ready to become OrderItems:
-    {product, color, variant, quantity, price, is_auction}. Raises PricingError for a line that can't be sold."""
+    {product, color, variant, quantity, price, is_auction, auction}. Raises PricingError for a line that can't be sold.
+    With lock (inside a transaction), the auctions priced stay locked so no other order can take them meanwhile."""
     lines = []
     auction_used = set()
     for item in items:
@@ -79,17 +72,17 @@ def price_items(items, now=None):
         variant = Variant.objects.filter(id=variant_id, product=product).first() if variant_id else None
         quantity = _quantity(item.get('quantity'))
 
-        unit, is_auction = price_line(product, variant, item.get('price'), now)
-        if is_auction and product.pk in auction_used:
-            unit, is_auction = full_price(product, variant), False
+        wants_auction = item.get('isAuctionPrice') is True and product.pk not in auction_used
+        unit, auction = price_line(product, variant, wants_auction, now, lock)
         base = {'product': product, 'color': color, 'variant': variant}
-        if is_auction:
+        if auction:
             auction_used.add(product.pk)
-            lines.append({**base, 'quantity': 1, 'price': unit, 'is_auction': True})
+            lines.append({**base, 'quantity': 1, 'price': unit, 'is_auction': True, 'auction': auction})
             if quantity > 1:  # only one unit gets the auction price
-                lines.append({**base, 'quantity': quantity - 1, 'price': full_price(product, variant), 'is_auction': False})
+                lines.append({**base, 'quantity': quantity - 1, 'price': full_price(product, variant),
+                              'is_auction': False, 'auction': None})
         else:
-            lines.append({**base, 'quantity': quantity, 'price': unit, 'is_auction': False})
+            lines.append({**base, 'quantity': quantity, 'price': unit, 'is_auction': False, 'auction': None})
     return lines
 
 
@@ -104,3 +97,43 @@ def coupon_discount(coupon, subtotal, shipping):
     else:
         discount = 0
     return max(0, min(discount, subtotal + shipping))
+
+
+def bundle_savings(counts):
+    """Bundle discounts for a cart. `counts` maps product pk -> units bought at full price (auction units don't count).
+    Each complete set of an active bundle earns its saving: what the set costs at base prices minus the bundle price,
+    so a pricier variant still pays its own difference. Bundles that save most are matched first, and a unit counts
+    towards one set only. Returns (total discount, [{bundle, sets, saving}])."""
+    from shop.models import Bundle  # here, not at the top: shop imports nothing from cart, keep it that way
+
+    left = {pk: q for pk, q in counts.items() if q > 0}
+    if not left:
+        return 0, []
+    bundles = (Bundle.objects.filter(active=True, items__product__in=list(left)).distinct()
+               .prefetch_related('items__product'))
+    offers = []
+    for b in bundles:
+        items = b.lines()
+        if items and all(i.product.in_stock for i in items) and b.saving > 0:
+            offers.append((b.saving, b, items))
+    offers.sort(key=lambda o: (-o[0], o[1].pk))
+
+    total, applied = 0, []
+    for saving, b, items in offers:
+        sets = min(left.get(i.product_id, 0) // i.quantity for i in items)
+        if sets <= 0:
+            continue
+        for i in items:
+            left[i.product_id] -= sets * i.quantity
+        total += sets * saving
+        applied.append({'bundle': b, 'sets': sets, 'saving': sets * saving})
+    return total, applied
+
+
+def counts_from_lines(lines):
+    """Units per product from priced checkout lines, leaving out auction-priced units."""
+    counts = {}
+    for l in lines:
+        if not l['is_auction']:
+            counts[l['product'].pk] = counts.get(l['product'].pk, 0) + l['quantity']
+    return counts

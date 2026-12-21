@@ -2,6 +2,7 @@ import sys
 from django.db import models
 from userauth.models import User
 import uuid
+from decimal import ROUND_CEILING, ROUND_DOWN, Decimal
 from django.conf import settings
 from django.utils import timezone
 from django.db.models import Avg
@@ -35,9 +36,6 @@ class Product(models.Model):
     trending = models.BooleanField(default=False)
     best_seller = models.BooleanField(default=False)
     featured = models.BooleanField(default=False)
-    auction = models.BooleanField(default=False)
-    auction_start_time = models.DateTimeField(null=True, blank=True)
-    base_price = models.FloatField(null=True, blank=True)
 
     def __str__(self):
         return self.name
@@ -231,3 +229,145 @@ class PageStats(models.Model):
 
     def __str__(self):
         return f"Visits: {self.visits}"
+
+
+class Bundle(models.Model):
+    """A set of products sold together for less. The saving is worked out live from the products' current
+    prices, so it stays true when a price changes. Checkout takes it off whenever a cart holds a full set."""
+    slug = models.SlugField(unique=True)
+    name = models.CharField(max_length=120)
+    tagline = models.CharField(max_length=200, blank=True, help_text='One line under the name, e.g. "Everything for a multi-day trek"')
+    description = models.TextField(blank=True, help_text='Plain text; a blank line starts a new paragraph')
+    price = models.PositiveIntegerField(help_text='What the whole set costs, in Rs')
+    active = models.BooleanField(default=True)
+    position = models.PositiveIntegerField(default=0, help_text='Lower comes first')
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ['position', '-created_at']
+
+    def __str__(self):
+        return self.name
+
+    def lines(self):
+        return [i for i in self.items.all()]
+
+    @property
+    def list_price(self):
+        """What the items cost bought one by one, at their base price."""
+        return sum(i.product.price * i.quantity for i in self.lines())
+
+    @property
+    def saving(self):
+        return max(0, self.list_price - self.price)
+
+    @property
+    def available(self):
+        lines = self.lines()
+        return self.active and bool(lines) and all(i.product.in_stock for i in lines)
+
+
+class BundleItem(models.Model):
+    bundle = models.ForeignKey(Bundle, related_name='items', on_delete=models.CASCADE)
+    product = models.ForeignKey(Product, related_name='bundle_items', on_delete=models.CASCADE)
+    quantity = models.PositiveIntegerField(default=1)
+    why = models.CharField(max_length=160, blank=True, help_text='Why it is in the kit, shown beside it')
+    position = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ['position', 'id']
+        unique_together = ['bundle', 'product']
+
+    def __str__(self):
+        return f"{self.quantity} x {self.product} in {self.bundle}"
+
+
+class Auction(models.Model):
+    """One unit of a product sold at a falling price: the first order placed while it is live gets it.
+
+    The price falls steadily from `start_price` by `drop_amount` every `drop_hours`, to the paisa, and stops at
+    `floor_price`. With no `ends_at` it then waits at the floor until someone buys it; with one, it ends unsold then.
+    The browser shows the same rule ticking; the order is charged `charge_price`, the price then rounded up to the rupee.
+    Only sold and cancelled are stored: scheduled, live and ended follow from the clock (see `state`).
+    """
+    ACTIVE, SOLD, CANCELLED = 'active', 'sold', 'cancelled'
+    STATUS_CHOICES = [(ACTIVE, 'Active'), (SOLD, 'Sold'), (CANCELLED, 'Cancelled')]
+
+    product = models.ForeignKey(Product, related_name='auctions', on_delete=models.CASCADE)
+    start_price = models.PositiveIntegerField(blank=True, help_text="Price when it starts. Blank: the product's price.")
+    floor_price = models.PositiveIntegerField(help_text='The price never falls below this.')
+    drop_amount = models.PositiveIntegerField(help_text='Rs the price falls ...')
+    drop_hours = models.DecimalField(max_digits=8, decimal_places=3, help_text='... every this many hours, steadily.')
+    starts_at = models.DateTimeField(default=timezone.now)
+    ends_at = models.DateTimeField(null=True, blank=True, help_text='Optional. Blank: stays at the floor price until sold.')
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default=ACTIVE)
+    sold_at = models.DateTimeField(null=True, blank=True)
+    sold_price = models.PositiveIntegerField(null=True, blank=True)
+    buyer = models.ForeignKey(User, related_name='auctions_won', on_delete=models.SET_NULL, null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['starts_at']
+
+    def __str__(self):
+        return f"Auction of {self.product} from {self.starts_at:%Y-%m-%d %H:%M}"
+
+    def clean(self):
+        from django.core.exceptions import ValidationError
+        if self.start_price is None and self.product_id:
+            self.start_price = self.product.price
+        errors = {}
+        if self.start_price is not None and self.floor_price is not None and self.floor_price > self.start_price:
+            errors['floor_price'] = 'The floor price must not be above the start price.'
+        if not self.drop_amount:
+            errors['drop_amount'] = 'The price must fall by something.'
+        if self.drop_hours is not None and self.drop_hours <= 0:
+            errors['drop_hours'] = 'Must be more than 0 hours.'
+        if self.ends_at and self.starts_at and self.ends_at <= self.starts_at:
+            errors['ends_at'] = 'Must be after the start.'
+        if self.pk:
+            # Once it has started, the price rule is fixed: the price comes from the time since the start, so a new
+            # rate or start would move it back up under people who have it in their cart
+            before = Auction.objects.filter(pk=self.pk).first()
+            if before and before.starts_at <= timezone.now():
+                for f in ('start_price', 'drop_amount', 'drop_hours', 'starts_at'):
+                    if getattr(before, f) != getattr(self, f):
+                        errors[f] = 'Fixed once the auction has started. Cancel it and start a new one instead.'
+                if self.floor_price is not None and self.floor_price > before.floor_price:
+                    errors['floor_price'] = 'Can only be lowered once the auction has started.'
+        if self.product_id and self.status == self.ACTIVE:
+            # One unfinished auction per product, so checkout always knows which one an order is buying
+            others = Auction.objects.filter(product_id=self.product_id, status=self.ACTIVE).exclude(pk=self.pk)
+            if any(a.state() in ('scheduled', 'live') for a in others):
+                errors['product'] = 'This product already has an auction that has not finished.'
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.start_price is None:
+            self.start_price = self.product.price
+        super().save(*args, **kwargs)
+
+    def _price(self, now):
+        elapsed = max(Decimal(0), Decimal(str((now - self.starts_at).total_seconds())))
+        fallen = Decimal(self.drop_amount) * elapsed / (Decimal(self.drop_hours) * 3600)
+        return max(Decimal(self.floor_price), Decimal(self.start_price) - fallen)
+
+    def exact_price(self, now=None):
+        """The price at `now` to the paisa, rounded down as the page shows it."""
+        return self._price(now or timezone.now()).quantize(Decimal('0.01'), rounding=ROUND_DOWN)
+
+    def charge_price(self, now=None):
+        """What an order placed at `now` pays: the price rounded up to the rupee."""
+        return int(self._price(now or timezone.now()).to_integral_value(rounding=ROUND_CEILING))
+
+    def state(self, now=None):
+        """scheduled, live, ended (time ran out unsold), sold or cancelled."""
+        if self.status != self.ACTIVE:
+            return self.status
+        now = now or timezone.now()
+        if now < self.starts_at:
+            return 'scheduled'
+        if self.ends_at and now >= self.ends_at:
+            return 'ended'
+        return 'live'

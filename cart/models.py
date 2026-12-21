@@ -109,6 +109,8 @@ class OrderItem(models.Model):
     variant = models.ForeignKey('shop.Variant', related_name='order_items', on_delete=models.SET_NULL, null=True, blank=True)
     quantity = models.PositiveIntegerField(default=1)  # Default to 1, but can be adjusted
     price = models.PositiveIntegerField(default=0)  # Store price at time of order (auction vs full price)
+    # The auction this unit was bought from, which the order marked sold
+    auction = models.ForeignKey('shop.Auction', related_name='order_items', on_delete=models.SET_NULL, null=True, blank=True)
 
     def __str__(self):
         return f"{self.quantity} x {self.product}"
@@ -133,6 +135,7 @@ class Delivery(models.Model):
     shipping_cost = models.FloatField(default=0)
     subtotal = models.FloatField(default=0,null=True,blank=True)
     discount = models.FloatField(default=0,null=True,blank=True)
+    bundle_discount = models.FloatField(default=0)  # bundle savings, kept apart from the coupon's `discount`
     payment_amount = models.FloatField(default=0)
     payment_status = models.CharField(max_length=10,null=True,blank=True)
     coupon_code = models.CharField(max_length=100,null=True,blank=True)
@@ -148,12 +151,14 @@ class Cart(models.Model):
     variant = models.ForeignKey('shop.Variant', related_name='cart', on_delete=models.CASCADE, null=True, blank=True)
     quantity = models.PositiveIntegerField(default=1)  # Default to 1, but can be adjusted
     price = models.PositiveIntegerField(default=0)
+    # One unit at the live auction's price, kept apart from full-price units of the same product
+    is_auction = models.BooleanField(default=False)
 
     def __str__(self):
         return f"{self.quantity} x {self.product}"
 
     class Meta:
-        unique_together = ['user', 'product', 'color', 'variant']
+        unique_together = ['user', 'product', 'color', 'variant', 'is_auction']
 
 
 class Coupon(models.Model):

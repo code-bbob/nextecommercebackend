@@ -89,10 +89,12 @@ class CartSerializer(serializers.ModelSerializer):
     color_name = serializers.CharField(source='color.name', read_only=True)
     variant_id = serializers.IntegerField(source='variant.id', read_only=True)
     variant_name = serializers.CharField(source='variant.name', read_only=True)
+    isAuctionPrice = serializers.BooleanField(source='is_auction', read_only=True)
 
     class Meta:
         model = Cart
-        fields = ['id','product_id', 'image', 'quantity','name','price','color','color_name','variant_id','variant_name']
+        fields = ['id','product_id', 'image', 'quantity','name','price','color','color_name','variant_id','variant_name',
+                  'isAuctionPrice']
 
     def get_image(self, obj):
         request = self.context.get('request')  # Get request from context

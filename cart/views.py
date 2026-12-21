@@ -7,7 +7,7 @@ from rest_framework.permissions import IsAuthenticated, AllowAny, IsAdminUser
 import random
 from rest_framework import generics
 from .utils import Util
-from shop.models import Product, Variant, Color
+from shop.models import Auction, Product, Variant, Color
 import datetime
 from django.core.mail import EmailMultiAlternatives
 from django.utils.html import strip_tags
@@ -18,7 +18,8 @@ import uuid
 
 from . import notify
 from .delivery import zone_for
-from .pricing import PricingError, coupon_discount, price_items, price_line
+from .pricing import (PricingError, bundle_savings, counts_from_lines, coupon_discount, full_price, price_items,
+                      price_line)
 
 
 class OrderAPIView(APIView):
@@ -115,49 +116,57 @@ class CheckoutAPIView(APIView):
         # Get user if authenticated
         user = request.user if request.user and request.user.is_authenticated else None
 
-        # Prices, delivery and discount are worked out here; the browser's figures are only checked against them
         try:
-            lines = price_items(cart_items_data)
-        except PricingError as e:
-            return Response({'detail': str(e)}, status=status.HTTP_400_BAD_REQUEST)
-        zone = zone_for(data.get('city'), data.get('municipality'))
-        subtotal = sum(l['price'] * l['quantity'] for l in lines)
-        coupon = Coupon.objects.filter(code=coupon_used).first() if coupon_used else None
-        discount = coupon_discount(coupon, subtotal, zone['cost'])
-        total = max(0, subtotal + zone['cost'] - discount)
-
-        # If the customer was shown less than this (a price went up, or an auction price wasn't valid),
-        # don't charge more than they agreed to: send back the current prices so they can review them
-        try:
-            shown_total = float(data.get('payment_amount'))
-        except (TypeError, ValueError):
-            shown_total = None
-        if shown_total is not None and total > shown_total + 1:
-            return Response({
-                'detail': 'Some prices have changed since you added these items. Please review your total and place the order again.',
-                'price_changed': True,
-                'total': total,
-                'items': [
-                    {
-                        'product_id': l['product'].product_id,
-                        'selected_color_id': l['color'].id if l['color'] else None,
-                        'selected_variant_id': l['variant'].id if l['variant'] else None,
-                        'quantity': l['quantity'],
-                        'price': l['price'],
-                        'isAuctionPrice': l['is_auction'],
-                    }
-                    for l in lines
-                ],
-            }, status=status.HTTP_409_CONFLICT)
-
-        try:
-            # Use atomic transaction to ensure data consistency
             with transaction.atomic():
+                # Prices, delivery and discount are worked out here; the browser's figures are only checked against
+                # them. Auctions priced here stay locked until this order is saved, so two orders can't both win one
+                try:
+                    lines = price_items(cart_items_data, lock=True)
+                except PricingError as e:
+                    return Response({'detail': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+                zone = zone_for(data.get('city'), data.get('municipality'))
+                subtotal = sum(l['price'] * l['quantity'] for l in lines)
+                coupon = Coupon.objects.filter(code=coupon_used).first() if coupon_used else None
+                discount = coupon_discount(coupon, subtotal, zone['cost'])
+                bundle_discount, _ = bundle_savings(counts_from_lines(lines))
+                total = max(0, subtotal + zone['cost'] - discount - bundle_discount)
+
+                # An auction asked for but no longer live (sold to someone else, or ended) is never swapped for the
+                # full price silently. Nor is anything charged above what the customer was shown: either way, send
+                # back the current prices so they can review them
+                lost = _lost_auctions(cart_items_data, lines)
+                try:
+                    shown_total = float(data.get('payment_amount'))
+                except (TypeError, ValueError):
+                    shown_total = None
+                if lost or (shown_total is not None and total > shown_total + 1):
+                    detail = 'Some prices have changed since you added these items. Please review your total and place the order again.'
+                    if lost:
+                        detail = (f"The auction for {', '.join(lost)} is over: someone else bought it, or it ended. "
+                                  "It's at the regular price in your cart now. Please review your total and place the order again.")
+                    return Response({
+                        'detail': detail,
+                        'price_changed': True,
+                        'auction_lost': lost,
+                        'total': total,
+                        'items': [
+                            {
+                                'product_id': l['product'].product_id,
+                                'selected_color_id': l['color'].id if l['color'] else None,
+                                'selected_variant_id': l['variant'].id if l['variant'] else None,
+                                'quantity': l['quantity'],
+                                'price': l['price'],
+                                'isAuctionPrice': l['is_auction'],
+                            }
+                            for l in lines
+                        ],
+                    }, status=status.HTTP_409_CONFLICT)
+
                 order = Order.objects.create(user=user, status='Placed')
                 for l in lines:
                     OrderItem.objects.create(
                         order=order, product=l['product'], color=l['color'], variant=l['variant'],
-                        quantity=l['quantity'], price=l['price'],
+                        quantity=l['quantity'], price=l['price'], auction=l['auction'],
                     )
 
                 # Create delivery info
@@ -175,6 +184,7 @@ class CheckoutAPIView(APIView):
                     'shipping_cost': zone['cost'],
                     'subtotal': subtotal,
                     'discount': discount,
+                    'bundle_discount': bundle_discount,
                     'payment_amount': total,
                     'payment_status': 'Pending',
                     'coupon_code': coupon_used,
@@ -186,6 +196,13 @@ class CheckoutAPIView(APIView):
                     return Response(delivery_serializer.errors, status=status.HTTP_400_BAD_REQUEST)
                 
                 delivery = delivery_serializer.save(order=order)
+
+                # The auction units in this order are sold: no later order can have them
+                now = timezone.now()
+                for l in lines:
+                    if l['auction']:
+                        Auction.objects.filter(pk=l['auction'].pk).update(
+                            status=Auction.SOLD, sold_at=now, sold_price=l['price'], buyer=user)
                 
                 # Apply coupon (increment usage count) if valid
                 if coupon_used:
@@ -210,6 +227,14 @@ class CheckoutAPIView(APIView):
             if 'order' in locals():
                 order.delete()
             return Response({'detail': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+def _lost_auctions(items, lines):
+    """Names of products whose auction price was asked for but which no line got: the auction is no longer live."""
+    won = {l['product'].product_id for l in lines if l['is_auction']}
+    asked = {str(i.get('product_id')) for i in items if isinstance(i, dict) and i.get('isAuctionPrice') is True}
+    names = {l['product'].product_id: l['product'].name for l in lines}
+    return sorted(names[pid] for pid in asked - won if pid in names)
+
 
 class DeliveryView(APIView):
     # Legacy: writes delivery amounts as sent. The storefront uses CheckoutAPIView, so only staff may call this
@@ -396,6 +421,29 @@ class DeliveryView(APIView):
             return Response({'error': 'Invalid data'}, status=status.HTTP_400_BAD_REQUEST)
 
 
+def _add_line(user, product, color, variant, quantity, price, auction):
+    """Add units to a user's cart. With a live auction, one unit goes on its own line at the auction price and the
+    rest join the full-price line, the way checkout will charge them."""
+    if auction:
+        line, created = Cart.objects.get_or_create(user=user, product=product, color=color, variant=variant,
+                                                   is_auction=True, defaults={'quantity': 1, 'price': price})
+        if created:
+            quantity -= 1
+        else:
+            line.price = price
+            line.save(update_fields=['price'])
+        if quantity < 1:
+            return line
+        price = full_price(product, variant)
+    line, created = Cart.objects.get_or_create(user=user, product=product, color=color, variant=variant,
+                                               is_auction=False, defaults={'quantity': quantity, 'price': price})
+    if not created:
+        line.quantity += quantity
+        line.price = price
+        line.save(update_fields=['quantity', 'price'])
+    return line
+
+
 class CartView(APIView):
     """Manage the shopping cart"""
 
@@ -404,12 +452,25 @@ class CartView(APIView):
     def get(self, request):
         """Retrieve all cart items for the authenticated user"""
         cart_items = list(Cart.objects.filter(user=request.user).select_related('product', 'variant'))
-        # Keep prices current: a price change or an auction that's no longer valid shows up before checkout
+        # Keep prices current: a price change, a lower auction price, or an auction that's over shows up before checkout
         for item in cart_items:
-            price, _ = price_line(item.product, item.variant, item.price)
-            if price != item.price:
+            price, auction = price_line(item.product, item.variant, item.is_auction)
+            if item.is_auction and not auction:
+                # The auction is over: the unit is at full price now, so it joins any full-price line of the product
+                same = Cart.objects.filter(user=request.user, product=item.product, color=item.color,
+                                           variant=item.variant, is_auction=False).first()
+                if same:
+                    same.quantity += item.quantity
+                    same.save(update_fields=['quantity'])
+                    item.delete()
+                    continue
+                item.is_auction = False
+                item.price = price
+                item.save(update_fields=['price', 'is_auction'])
+            elif price != item.price:
                 item.price = price
                 item.save(update_fields=['price'])
+        cart_items = list(Cart.objects.filter(user=request.user).select_related('product', 'variant'))
         serializer = CartSerializer(cart_items, many=True, context={'request': request})
         return Response(serializer.data)
 
@@ -450,23 +511,8 @@ class CartView(APIView):
 
         # Get quantity (default is 1)
         quantity = int(data.get('quantity', 1))
-        is_auction_price = bool(data.get('isAuctionPrice', False))
-        price, _ = price_line(product, selected_variant, data.get('price') if is_auction_price else None)
-
-        # Check if the product is already in the cart
-        cart_item, created = Cart.objects.get_or_create(
-            user=request.user,
-            product=product,
-            color=selected_color,
-            variant=selected_variant,
-            defaults={'quantity': quantity,'price':price}
-        )
-
-        # If item exists, update quantity
-        if not created:
-            cart_item.quantity += quantity
-            cart_item.price = price
-            cart_item.save()
+        price, auction = price_line(product, selected_variant, data.get('isAuctionPrice') is True)
+        cart_item = _add_line(request.user, product, selected_color, selected_variant, quantity, price, auction)
 
         return Response({
             "message": "Added to cart",
@@ -494,15 +540,14 @@ class CartView(APIView):
             except Product.DoesNotExist:
                 return Response({"error": "Product not found"}, status=status.HTTP_404_NOT_FOUND)
 
-            filters = {'user': request.user, 'product': product}
+            filters = {'user': request.user, 'product': product, 'is_auction': data.get('isAuctionPrice') is True}
             if color_id is not None:
                 filters['color_id'] = color_id
             if variant_id is not None:
                 filters['variant_id'] = variant_id
 
-            try:
-                cart_item = Cart.objects.get(**filters)
-            except Cart.DoesNotExist:
+            cart_item = Cart.objects.filter(**filters).first()
+            if cart_item is None:
                 return Response({"error": "Item not found in cart"}, status=status.HTTP_404_NOT_FOUND)
 
         # Get and validate the new quantity
@@ -517,6 +562,8 @@ class CartView(APIView):
         except ValueError:
             return Response({"error": "Invalid quantity"}, status=status.HTTP_400_BAD_REQUEST)
 
+        if cart_item.is_auction and quantity > 1:
+            return Response({"error": "Only one unit can have the auction price"}, status=status.HTTP_400_BAD_REQUEST)
         cart_item.quantity = quantity
         cart_item.save()
 
@@ -550,18 +597,17 @@ class CartView(APIView):
         except Product.DoesNotExist:
             return Response({"error": "Product not found"}, status=status.HTTP_404_NOT_FOUND)
 
-        filters = {'user': request.user, 'product': product}
+        filters = {'user': request.user, 'product': product, 'is_auction': data.get('isAuctionPrice') is True}
         if color_id is not None:
             filters['color_id'] = color_id
         if variant_id is not None:
             filters['variant_id'] = variant_id
 
-        try:
-            cart_item = Cart.objects.get(**filters)
-            cart_item.delete()
-            return Response({"message": "Item removed from cart"}, status=status.HTTP_200_OK)
-        except Cart.DoesNotExist:
+        cart_item = Cart.objects.filter(**filters).first()
+        if cart_item is None:
             return Response({"error": "Item not found in cart"}, status=status.HTTP_404_NOT_FOUND)
+        cart_item.delete()
+        return Response({"message": "Item removed from cart"}, status=status.HTTP_200_OK)
 
 class MergeCartView(APIView):
     """
@@ -590,8 +636,6 @@ class MergeCartView(APIView):
             quantity = item_data.get("quantity", 1)
             color_id = item_data.get('selected_color_id') or item_data.get('color')
             variant_id = item_data.get('selected_variant_id') or item_data.get('variant_id')
-            is_auction_price = bool(item_data.get('isAuctionPrice', False))
-            
             if not product_id:
                 continue  # Skip items without a product_id
 
@@ -609,21 +653,12 @@ class MergeCartView(APIView):
             if variant_id:
                 selected_variant = Variant.objects.filter(id=variant_id, product=product).first()
 
-            price, _ = price_line(product, selected_variant, item_data.get("price") if is_auction_price else None)
-
-            # Try to get an existing cart item for this product and user
-            cart_item, created = Cart.objects.get_or_create(
-                user=request.user,
-                product=product,
-                color=selected_color,
-                variant=selected_variant,
-                defaults={"quantity": quantity,"price":price}
-            )
-            if not created:
-                # If the item exists, update its quantity by adding the new quantity
-                cart_item.quantity += quantity
-                cart_item.price = price
-                cart_item.save()
+            try:
+                quantity = int(quantity)
+            except (TypeError, ValueError):
+                continue
+            price, auction = price_line(product, selected_variant, item_data.get('isAuctionPrice') is True)
+            cart_item = _add_line(request.user, product, selected_color, selected_variant, quantity, price, auction)
 
             merged_cart_items.append(cart_item)
 

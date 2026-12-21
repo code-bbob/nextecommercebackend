@@ -124,7 +124,6 @@ PRODUCT_PRICE = PriceTable(
         Column("price", SET, kind=int, required=True, minimum=0),
         Column("old_price", SET),
         Column("before_deal_price", SET),
-        Column("base_price", SET),
     ),
     key_of=lambda product: (product.product_id,),
     base_queryset=lambda: Product.objects.all(),

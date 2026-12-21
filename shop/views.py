@@ -1,12 +1,14 @@
+from django.utils import timezone
+import datetime
 from rest_framework.permissions import IsAdminUser
 from django.shortcuts import render
 import re
 from urllib.parse import unquote
 from typing import Optional
 from datetime import date
-from .models import Product,Comment, PageStats
+from .models import Auction, Product, Comment, PageStats
 from math import ceil
-from .serializers import ProductSerializer, CommentSerializer, ReplySerializer, RatingSerializer, SeriesSerializer, GetProductSerializer
+from .serializers import AuctionSerializer, ProductSerializer, CommentSerializer, ReplySerializer, RatingSerializer, SeriesSerializer, GetProductSerializer
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework import filters
@@ -29,6 +31,19 @@ def decode_slug(value: Optional[str]) -> Optional[str]:
     decoded = decoded.replace('-', ' ')
     decoded = re.sub(r"\s+", " ", decoded).strip()
     return decoded or None
+
+
+def slug_key(value) -> str:
+    """Same rules as the frontend's toSlug (utils/slugify.js), so "Headphone (a)" -> "headphone-a"."""
+    value = re.sub(r"['’]", "", str(value).strip().lower())
+    return re.sub(r"[^a-z0-9]+", "-", value).strip("-")
+
+
+def ids_for_slug(model, raw):
+    """Ids of the rows whose name slugifies to the URL segment. Names can hold brackets, dots or
+    hyphens ("Headphone (a)", "HOCO.", "TP-Link") that the slug drops, so an exact-name match can't work."""
+    key = slug_key(unquote(str(raw)))
+    return [pk for pk, name in model.objects.values_list('pk', 'name') if slug_key(name) == key]
 
 # @api_view(['GET'])
 # def getProduct(request):
@@ -257,23 +272,23 @@ class CatSearch(generics.ListAPIView):
     pagination_class = CustomPagination
 
     def get_queryset(self):
-        cat = decode_slug(self.kwargs.get('name'))
+        cat = self.kwargs.get('name')
         brand = decode_slug(self.kwargs.get('brandname'))
         series = decode_slug(self.kwargs.get('series')) or decode_slug(self.kwargs.get('seriesname'))
 
         min_rating = self.request.query_params.get('min_rating')
         min_price = self.request.query_params.get('min_price')
         max_price = self.request.query_params.get('max_price')
-        
-        queryset = Product.objects.filter(category__name__iexact=cat).select_related(
+
+        queryset = Product.objects.filter(category_id__in=ids_for_slug(Category, cat)).select_related(
             'brand', 'category', 'sub_category', 'series'
         ).prefetch_related(
             'ratings', 'colors'
         )
         if brand:
-            queryset = queryset.filter(brand__name__iexact=brand)
+            queryset = queryset.filter(brand_id__in=ids_for_slug(Brand, brand))
         if series:
-            queryset = queryset.filter(series__name__iexact=series)
+            queryset = queryset.filter(series_id__in=ids_for_slug(Series, series))
         queryset = queryset.annotate(
             rating=Avg('ratings__rating'),
             ratings_count=Count('ratings')
@@ -353,18 +368,17 @@ class CatBrandSearch(generics.ListAPIView):
     pagination_class = CustomPagination
 
     def get_queryset(self):
-        cat = decode_slug(self.kwargs.get('catname'))
+        cat = self.kwargs.get('catname')
         brand = decode_slug(self.kwargs.get('brandname'))
 
-        
+
         min_rating = self.request.query_params.get('min_rating')
         min_price = self.request.query_params.get('min_price')
         max_price = self.request.query_params.get('max_price')
 
+        queryset = Product.objects.filter(category_id__in=ids_for_slug(Category, cat))
         if brand:
-            queryset = Product.objects.filter(category__name__iexact=cat, brand__name__iexact=brand)
-        else:
-            queryset = Product.objects.filter(category__name__iexact=cat)
+            queryset = queryset.filter(brand_id__in=ids_for_slug(Brand, brand))
         queryset = queryset.annotate(
             rating=Avg('ratings__rating'),
             ratings_count=Count('ratings')
@@ -408,9 +422,9 @@ class SeriesSearch(generics.ListAPIView):
             return Product.objects.none()
 
         return Product.objects.filter(
-            category__name__iexact=cat,
-            brand__name__iexact=brand,
-            series__name__iexact=series,
+            category_id__in=ids_for_slug(Category, cat),
+            brand_id__in=ids_for_slug(Brand, brand),
+            series_id__in=ids_for_slug(Series, series),
         )
 
 class CommentView(APIView):
@@ -656,12 +670,42 @@ class VisitView(APIView):
         stats.save()
         return Response({'visits': stats.visits})
 
-class AuctionProductView(generics.ListAPIView):
-    serializer_class = GetProductSerializer
-    pagination_class = CustomPagination
-    
-    def get_queryset(self):        
-        return Product.objects.filter(auction=True).order_by('auction_start_time')
+RECENT_AUCTIONS = datetime.timedelta(hours=24)
+
+
+def _auctions_on_show(now):
+    """Auctions the auction page shows: upcoming and live ones, and those sold or ended in the last day."""
+    from django.db.models import Q
+    recent = now - RECENT_AUCTIONS
+    return (Auction.objects.filter(
+        Q(status=Auction.ACTIVE, ends_at__isnull=True) | Q(status=Auction.ACTIVE, ends_at__gt=recent)
+        | Q(status=Auction.SOLD, sold_at__gt=recent)).order_by('starts_at'))
+
+
+class AuctionListView(APIView):
+    """GET /shop/api/auction/: the auctions on show, with the server's clock so the page can run each price itself."""
+    authentication_classes = []
+
+    def get(self, request):
+        now = timezone.now()
+        auctions = _auctions_on_show(now).select_related('product').prefetch_related('product__images')[:50]
+        data = AuctionSerializer(auctions, many=True, context={'request': request, 'now': now}).data
+        return Response({'server_now': now, 'results': data}, headers={'Cache-Control': 'no-store'})
+
+
+class AuctionStatusView(APIView):
+    """GET /shop/api/auction/status/: just which auctions are on show and their state, for the page to poll cheaply.
+    The price needs no polling: it follows from the clock."""
+    authentication_classes = []
+
+    def get(self, request):
+        now = timezone.now()
+        auctions = _auctions_on_show(now)[:50]
+        return Response({
+            'server_now': now,
+            'auctions': [{'id': a.id, 'state': a.state(now), 'sold_at': a.sold_at, 'sold_price': a.sold_price}
+                         for a in auctions],
+        }, headers={'Cache-Control': 'no-store'})
 
 class BulkAttributeUpdateView(APIView):
     permission_classes = [IsAdminUser]  # replaces a product's specs: staff only

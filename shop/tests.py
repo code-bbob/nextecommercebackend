@@ -720,7 +720,6 @@ class PriceSheetTest(TestCase):
                 "price",
                 "old_price",
                 "before_deal_price",
-                "base_price",
             ],
         )
 
@@ -767,12 +766,12 @@ class PriceSheetTest(TestCase):
 
     def test_the_optional_price_columns_are_written_when_given(self):
         self.export()
-        self.edit_product(self.iphone, old_price="119900", base_price="89900")
+        self.edit_product(self.iphone, old_price="119900", before_deal_price="89900")
         self.import_prices("--only", "product")
 
         iphone = Product.objects.get(product_id=self.iphone.product_id)
         self.assertEqual(iphone.old_price, 119900)
-        self.assertEqual(iphone.base_price, 89900)
+        self.assertEqual(iphone.before_deal_price, 89900)
 
     def test_a_variant_sheet_moves_the_delta_and_leaves_the_product_price(self):
         self.export()
@@ -1021,7 +1020,7 @@ def _dataset(row):
 
 from django.contrib.auth import get_user_model
 from rest_framework.test import APIClient
-from shop.models import Brand, Category, Product, Variant
+from shop.models import Brand, Bundle, Category, Product, Variant
 
 
 class AdminProductsAPITests(TestCase):
@@ -1081,3 +1080,58 @@ class AdminProductsAPITests(TestCase):
         self.assertEqual(r2.status_code, 409)  # in an order: can't delete
         self.assertTrue(Product.objects.filter(pk=src).exists())
         self.assertEqual(self.client.delete(f'{self.base}{r.data["product_id"]}/').status_code, 204)
+
+
+class AdminBundleApiTests(TestCase):
+    """The admin's Bundles screens: create, edit, switch off and delete, with the checks a shop owner needs."""
+
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        from rest_framework.test import APIClient
+        User = get_user_model()
+        self.staff = User.objects.create_user(email='bstaff@example.com', name='Staff', password='x')
+        self.staff.is_staff = True
+        self.staff.save()
+        self.client = APIClient()
+        self.client.force_authenticate(self.staff)
+        self.a = Product.objects.create(name='Power bank', price=3000, in_stock=True)
+        self.b = Product.objects.create(name='Headphones', price=4500, in_stock=True)
+
+    def body(self, **over):
+        return {'name': 'Bus Kit', 'tagline': 'For the bus', 'description': 'One.\n\nTwo.', 'price': 6500,
+                'items': [{'product_id': self.a.pk, 'quantity': 1, 'why': 'Charge'}, {'product_id': self.b.pk}], **over}
+
+    def test_create_edit_toggle_delete(self):
+        res = self.client.post('/shop/api/admin/bundles/', self.body(), format='json')
+        self.assertEqual(res.status_code, 201, res.content)
+        d = res.json()
+        self.assertEqual((d['slug'], d['list_price'], d['saving'], len(d['items'])), ('bus-kit', 7500, 1000, 2))
+        url = f"/shop/api/admin/bundles/{d['id']}/"
+        res = self.client.patch(url, {'items': [{'product_id': self.a.pk, 'quantity': 2}, {'product_id': self.b.pk}], 'price': 9000}, format='json')
+        self.assertEqual((res.json()['list_price'], res.json()['saving']), (10500, 1500))
+        self.client.patch(url, {'active': False}, format='json')
+        self.assertEqual(self.client.get('/shop/api/bundles/').json(), [])  # switched off: gone from the store
+        self.assertEqual(len(self.client.get('/shop/api/admin/bundles/').json()['results']), 1)
+        self.assertEqual(self.client.delete(url).status_code, 204)
+        self.assertFalse(Bundle.objects.exists())
+
+    def test_refuses_bad_bundles(self):
+        cases = {
+            'price at or above the separate total': self.body(price=7500),
+            'no products': self.body(items=[]),
+            'one single item': self.body(items=[{'product_id': self.a.pk}], price=100),
+            'same product twice': self.body(items=[{'product_id': self.a.pk}, {'product_id': self.a.pk}]),
+            'unknown product': self.body(items=[{'product_id': 'nope'}, {'product_id': self.b.pk}]),
+            'no name': self.body(name=' '),
+        }
+        for why, body in cases.items():
+            res = self.client.post('/shop/api/admin/bundles/', body, format='json')
+            self.assertEqual(res.status_code, 400, why)
+            self.assertTrue(res.json()['detail'], why)
+        self.client.post('/shop/api/admin/bundles/', self.body(), format='json')
+        res = self.client.post('/shop/api/admin/bundles/', self.body(name='Other', slug='bus-kit'), format='json')
+        self.assertIn('already uses', res.json()['detail'])
+
+    def test_needs_staff(self):
+        from rest_framework.test import APIClient
+        self.assertIn(APIClient().get('/shop/api/admin/bundles/').status_code, (401, 403))

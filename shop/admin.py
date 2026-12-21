@@ -3,7 +3,10 @@ from django.utils.html import format_html
 from import_export.admin import ImportExportModelAdmin
 
 from .models import (
+    Auction,
     Brand,
+    Bundle,
+    BundleItem,
     Category,
     Color,
     Comment,
@@ -284,6 +287,44 @@ class ProductsAdmin(CategoryScopedAdmin):
 
 
 admin.site.register(Product, ProductsAdmin)
+
+
+@admin.register(Auction)
+class AuctionAdmin(admin.ModelAdmin):
+    """Set up a falling-price auction: the price falls `drop_amount` every `drop_hours` from the start price to the
+    floor. The first order placed while it is live buys it, and it is marked sold by itself."""
+    list_display = ("product", "state_label", "start_price", "floor_price", "drop_rate", "price_now",
+                    "starts_at", "ends_at", "sold_price", "sold_at")
+    list_filter = ("status",)
+    search_fields = ("product__name", "product__product_id")
+    autocomplete_fields = ("product",)
+    readonly_fields = ("sold_at", "sold_price", "buyer", "created_at", "price_now")
+    fieldsets = (
+        (None, {"fields": ("product", "status")}),
+        ("Price", {"fields": ("start_price", "floor_price", "drop_amount", "drop_hours", "price_now")}),
+        ("When", {"fields": ("starts_at", "ends_at")}),
+        ("Sale", {"fields": ("sold_at", "sold_price", "buyer", "created_at")}),
+    )
+    actions = ("cancel",)
+
+    @admin.display(description="State")
+    def state_label(self, obj):
+        return obj.state().capitalize()
+
+    @admin.display(description="Drop")
+    def drop_rate(self, obj):
+        return f"Rs {obj.drop_amount} / {obj.drop_hours.normalize()} h"
+
+    @admin.display(description="Price now")
+    def price_now(self, obj):
+        if not obj.pk:
+            return "-"
+        return f"Rs {obj.exact_price():,}" if obj.state() == "live" else "-"
+
+    @admin.action(description="Cancel the selected auctions that haven't sold")
+    def cancel(self, request, queryset):
+        n = queryset.filter(status=Auction.ACTIVE).update(status=Auction.CANCELLED)
+        self.message_user(request, f"Cancelled {n} auction(s).")
 admin.site.register(Comment)
 admin.site.register(Repliess)
 admin.site.register(Brand, BrandAdmin)
@@ -296,3 +337,26 @@ admin.site.register(SubCategory, SubCategoryAdmin)
 admin.site.register(PredefinedAttribute, PredefinedAttributeAdmin)
 admin.site.register(ProductAttribute, ProductAttributeAdmin)
 admin.site.register(Rating)
+
+
+class BundleItemInline(admin.TabularInline):
+    model = BundleItem
+    extra = 1
+    autocomplete_fields = ['product']
+    fields = ['product', 'quantity', 'why', 'position']
+
+
+@admin.register(Bundle)
+class BundleAdmin(admin.ModelAdmin):
+    list_display = ['name', 'price', 'list_price_display', 'saving_display', 'active', 'position']
+    list_editable = ['active', 'position']
+    prepopulated_fields = {'slug': ('name',)}
+    inlines = [BundleItemInline]
+
+    @admin.display(description='Bought separately')
+    def list_price_display(self, obj):
+        return f'Rs {obj.list_price:,}'
+
+    @admin.display(description='Customer saves')
+    def saving_display(self, obj):
+        return f'Rs {obj.saving:,}'

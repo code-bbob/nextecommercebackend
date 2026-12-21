@@ -95,13 +95,14 @@ def payment_of(order):
     d = getattr(order, 'delivery', None)
     if not d:
         total = sum(i.price * i.quantity for i in order.order_items.all())
-        return {'method': None, 'status': None, 'subtotal': total, 'shipping': 0, 'discount': 0, 'total': total, 'coupon': None}
+        return {'method': None, 'status': None, 'subtotal': total, 'shipping': 0, 'discount': 0, 'bundle_discount': 0, 'total': total, 'coupon': None}
     return {
         'method': d.payment_method or 'COD',
         'status': d.payment_status or 'Pending',
         'subtotal': d.subtotal or 0,
         'shipping': d.shipping_cost or 0,
         'discount': d.discount or 0,
+        'bundle_discount': d.bundle_discount or 0,
         'total': d.payment_amount or 0,
         'coupon': d.coupon_code or None,
     }

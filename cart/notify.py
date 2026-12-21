@@ -134,6 +134,8 @@ def new_order_message(order):
         *items,
         f'Delivery: {rs(d.shipping_cost)}',
     ]
+    if d.bundle_discount:
+        lines.append(f'Bundle saving: −{rs(d.bundle_discount)}')
     if d.coupon_code:
         lines.append(f'Coupon {esc(d.coupon_code)}: −{rs(d.discount)}')
     return '\n'.join(lines), order_button(order)

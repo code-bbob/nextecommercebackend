@@ -100,7 +100,7 @@ class BundleQuoteView(APIView):
             pid = str(it.get('product_id') or '')
             if pid and 0 < q <= 50:
                 wanted[pid] = wanted.get(pid, 0) + q
-        in_stock = set(Product.objects.filter(pk__in=list(wanted), in_stock=True).values_list('pk', flat=True))
+        in_stock = set(Product.objects.visible().filter(pk__in=list(wanted), in_stock=True).values_list('pk', flat=True))
         total, applied = bundle_savings({pk: q for pk, q in wanted.items() if pk in in_stock})
         return Response({
             'saving': total,

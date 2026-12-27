@@ -271,6 +271,7 @@ class ProductsAdmin(CategoryScopedAdmin):
         "price",
         "in_stock",
         "is_available",
+        "hidden",
     )
     list_filter = (
         "category",
@@ -279,6 +280,7 @@ class ProductsAdmin(CategoryScopedAdmin):
         "series",
         "in_stock",
         "is_available",
+        "hidden",
         "deal",
         "featured",
         "trending",

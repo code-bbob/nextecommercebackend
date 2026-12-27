@@ -14,7 +14,7 @@ from cart.admin_api import IsStaff
 from .models import Brand, Category, Color, PredefinedAttribute, Product, ProductAttribute, ProductImage, Series, SubCategory, Variant
 
 PAGE_SIZE = 50
-FLAGS = ('in_stock', 'deal', 'featured', 'best_seller', 'trending')
+FLAGS = ('in_stock', 'deal', 'featured', 'best_seller', 'trending', 'hidden')
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 
 

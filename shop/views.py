@@ -80,7 +80,7 @@ class GetProduct(APIView):
         ordering_fields = request.query_params.getlist('ordering')
         brand = request.query_params.get('brand')
         # Base queryset annotated with average rating and rating count
-        queryset = Product.objects.all().annotate(
+        queryset = Product.objects.visible().annotate(
             rating=Avg('ratings__rating'),
             ratings_count=Count('ratings')
         ).order_by('-published_date')
@@ -135,7 +135,7 @@ class GetDealProduct(APIView):
         brand = request.query_params.get('brand')
         # Base queryset annotated with average rating and rating count
         # Use select_related for ForeignKey relations and prefetch_related for reverse relations
-        queryset = Product.objects.filter(deal=True).select_related(
+        queryset = Product.objects.visible().filter(deal=True).select_related(
             'brand', 'category', 'sub_category', 'series'
         ).prefetch_related(
             'ratings', 'colors'
@@ -192,7 +192,7 @@ class ApiSearch(generics.ListAPIView):
     def get_queryset(self):
         # Base queryset annotated with average rating and ratings count
         # Use select_related for ForeignKey relations and prefetch_related for reverse relations
-        queryset = Product.objects.all().select_related(
+        queryset = Product.objects.visible().select_related(
             'brand', 'category', 'sub_category', 'series'
         ).prefetch_related(
             'ratings', 'colors'
@@ -246,7 +246,7 @@ class ApiSearch(generics.ListAPIView):
 
 
 class BrandSearch(generics.ListAPIView):
-    queryset = Product.objects.all()
+    queryset = Product.objects.visible()
     serializer_class = ProductSerializer
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
     search_fields = ['brandName']
@@ -256,7 +256,7 @@ class ProductSearch(APIView):
     
     def get(self,request,id):
         try:
-            product = Product.objects.get(pk=id)
+            product = Product.objects.visible().get(pk=id)
         except Product.DoesNotExist:
             return Response(status=status.HTTP_404_NOT_FOUND)
         serializer = ProductSerializer(product,context={"request": request})
@@ -280,7 +280,7 @@ class CatSearch(generics.ListAPIView):
         min_price = self.request.query_params.get('min_price')
         max_price = self.request.query_params.get('max_price')
 
-        queryset = Product.objects.filter(category_id__in=ids_for_slug(Category, cat)).select_related(
+        queryset = Product.objects.visible().filter(category_id__in=ids_for_slug(Category, cat)).select_related(
             'brand', 'category', 'sub_category', 'series'
         ).prefetch_related(
             'ratings', 'colors'
@@ -331,7 +331,7 @@ class SubcatSearch(generics.ListAPIView):
         min_price = self.request.query_params.get('min_price')
         max_price = self.request.query_params.get('max_price')
         
-        queryset = Product.objects.filter(sub_category__iexact=sub_cat)
+        queryset = Product.objects.visible().filter(sub_category__iexact=sub_cat)
 
         queryset = queryset.annotate(
             rating=Avg('ratings__rating'),
@@ -376,7 +376,7 @@ class CatBrandSearch(generics.ListAPIView):
         min_price = self.request.query_params.get('min_price')
         max_price = self.request.query_params.get('max_price')
 
-        queryset = Product.objects.filter(category_id__in=ids_for_slug(Category, cat))
+        queryset = Product.objects.visible().filter(category_id__in=ids_for_slug(Category, cat))
         if brand:
             queryset = queryset.filter(brand_id__in=ids_for_slug(Brand, brand))
         queryset = queryset.annotate(
@@ -421,7 +421,7 @@ class SeriesSearch(generics.ListAPIView):
         if not (cat and brand and series):
             return Product.objects.none()
 
-        return Product.objects.filter(
+        return Product.objects.visible().filter(
             category_id__in=ids_for_slug(Category, cat),
             brand_id__in=ids_for_slug(Brand, brand),
             series_id__in=ids_for_slug(Series, series),
@@ -469,7 +469,7 @@ class NavSearchView(APIView):
     def get(self,request):
         search = request.query_params.get('search')
         #now get 10 products that match the search
-        products = Product.objects.filter(name__icontains=search)[:10]
+        products = Product.objects.visible().filter(name__icontains=search)[:10]
         list = []
         for p in products:
             list.append({"name":p.name,"id":p.product_id,"image":p.images.first().image.url, "price":p.price})
@@ -511,11 +511,11 @@ class TaggedProductsView(APIView):
     def get(self,request):
         tag = request.query_params.get('tag')
         if tag == 'trending':
-            products = Product.objects.filter(trending=True)
+            products = Product.objects.visible().filter(trending=True)
         elif tag == 'best_seller':
-            products = Product.objects.filter(best_seller=True)
+            products = Product.objects.visible().filter(best_seller=True)
         elif tag == 'latest':
-            products = Product.objects.all().order_by('-published_date')[:12]
+            products = Product.objects.visible().order_by('-published_date')[:12]
         serializer = ProductSerializer(products,many=True,context={'request': request})
         return Response(serializer.data)
 
@@ -538,7 +538,7 @@ class RecommendationsView(APIView):
             return Response({'error': 'product_id is required'}, status=status.HTTP_400_BAD_REQUEST)
         
         try:
-            current_product = Product.objects.get(product_id=product_id)
+            current_product = Product.objects.visible().get(product_id=product_id)
         except Product.DoesNotExist:
             return Response({'error': 'Product not found'}, status=status.HTTP_404_NOT_FOUND)
         
@@ -556,7 +556,7 @@ class RecommendationsView(APIView):
             min_price = current_product.price * 1.1  # 10% higher
             max_price = current_product.price * 1.5  # 50% higher
             
-            upsell_candidates = Product.objects.filter(
+            upsell_candidates = Product.objects.visible().filter(
                 category=current_product.category,
                 price__gte=min_price,
                 price__lte=max_price,
@@ -601,7 +601,7 @@ class RecommendationsView(APIView):
             )
             
             if matching_categories.exists():
-                complementary_products = Product.objects.filter(
+                complementary_products = Product.objects.visible().filter(
                     category__in=matching_categories,
                     stock__gt=0
                 ).exclude(
@@ -635,7 +635,7 @@ class RecommendationsView(APIView):
         total_recs = len(recommendations['upsells']) + len(recommendations['complementary'])
         if total_recs < 10:
             needed = 15 - total_recs
-            trending_products = Product.objects.filter(
+            trending_products = Product.objects.visible().filter(
                 stock__gt=0
             ).filter(
                 trending=True

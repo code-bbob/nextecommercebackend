@@ -1135,3 +1135,52 @@ class AdminBundleApiTests(TestCase):
     def test_needs_staff(self):
         from rest_framework.test import APIClient
         self.assertIn(APIClient().get('/shop/api/admin/bundles/').status_code, (401, 403))
+
+
+class HiddenProductTests(TestCase):
+    """A hidden product stays in the database and the admin, but the shop doesn't show or sell it."""
+
+    def setUp(self):
+        from rest_framework.test import APIClient
+        cat = Category.objects.create(name='Gadgets')
+        brand = Brand.objects.create(name='Romoss')
+        self.shown = Product.objects.create(name='Shown bank', price=2000, category=cat, brand=brand, trending=True)
+        self.hidden = Product.objects.create(name='Hidden bank', price=2500, category=cat, brand=brand, trending=True, hidden=True)
+        self.client = APIClient()
+
+    def ids(self, data):
+        rows = data['results'] if isinstance(data, dict) else data
+        return {r.get('product_id') or r.get('id') for r in rows}
+
+    def test_not_listed_or_searchable(self):
+        self.assertEqual(self.ids(self.client.get('/shop/api/').json()), {self.shown.pk})
+        self.assertEqual(self.ids(self.client.get('/shop/api/catsearch/gadgets/').json()), {self.shown.pk})
+        self.assertEqual(self.ids(self.client.get('/shop/api/tagged/?tag=trending').json()), {self.shown.pk})
+        self.assertNotIn(self.hidden.pk, self.ids(self.client.get('/shop/api/search/?search=bank').json()))
+
+    def test_page_is_404_and_comes_back_when_unhidden(self):
+        self.assertEqual(self.client.get(f'/shop/api/{self.hidden.pk}/').status_code, 404)
+        self.hidden.hidden = False
+        self.hidden.save()
+        self.assertEqual(self.client.get(f'/shop/api/{self.hidden.pk}/').status_code, 200)
+
+    def test_cannot_be_priced_for_checkout(self):
+        from cart.pricing import PricingError, price_items
+        with self.assertRaises(PricingError):
+            price_items([{'product_id': self.hidden.pk, 'quantity': 1}])
+        self.assertEqual(len(price_items([{'product_id': self.shown.pk, 'quantity': 1}])), 1)
+
+    def test_admin_api_reads_and_sets_hidden(self):
+        from django.contrib.auth import get_user_model
+        from rest_framework.test import APIClient
+        staff = get_user_model().objects.create_user(email='s@example.com', name='S', password='x')
+        staff.is_staff = True
+        staff.save()
+        admin = APIClient()
+        admin.force_authenticate(staff)
+        rows = admin.get('/shop/api/admin/products/').json()['results']
+        self.assertEqual({r['product_id']: r['hidden'] for r in rows}, {self.shown.pk: False, self.hidden.pk: True})
+        r = admin.patch(f'/shop/api/admin/products/{self.hidden.pk}/', {'hidden': False}, format='json')
+        self.assertEqual(r.status_code, 200, r.data)
+        self.hidden.refresh_from_db()
+        self.assertFalse(self.hidden.hidden)

@@ -487,7 +487,7 @@ class CartView(APIView):
 
         # Try to fetch the Product instance
         try:
-            product = Product.objects.get(product_id=product_id)
+            product = Product.objects.visible().get(product_id=product_id)
         except Product.DoesNotExist:
             return Response({"error": "Product not found"}, status=status.HTTP_404_NOT_FOUND)
 
@@ -641,7 +641,7 @@ class MergeCartView(APIView):
 
             try:
                 # Assuming your Product model uses product_id as its UUID primary key
-                product = Product.objects.get(product_id=product_id)
+                product = Product.objects.visible().get(product_id=product_id)
             except Product.DoesNotExist:
                 continue  # Skip invalid products
 

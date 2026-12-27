@@ -64,6 +64,8 @@ def price_items(items, now=None, lock=False):
         product = Product.objects.filter(product_id=item.get('product_id')).first()
         if not product:
             raise PricingError(f'Product {item.get("product_id")} not found')
+        if product.hidden:
+            raise PricingError(f'{product.name} is no longer available')
         if not product.in_stock:
             raise PricingError(f'{product.name} is out of stock')
         color_id = item.get('selected_color_id') or item.get('color')

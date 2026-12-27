@@ -12,6 +12,12 @@ from ckeditor.fields import RichTextField
 # Create your models here.
 
 
+class ProductQuerySet(models.QuerySet):
+    def visible(self):
+        """Products the shop shows: everything not marked hidden."""
+        return self.filter(hidden=False)
+
+
 
 class Product(models.Model):
     # product_id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -36,6 +42,9 @@ class Product(models.Model):
     trending = models.BooleanField(default=False)
     best_seller = models.BooleanField(default=False)
     featured = models.BooleanField(default=False)
+    hidden = models.BooleanField(default=False, help_text='Hidden products are kept but not shown, searchable or orderable in the shop.')
+
+    objects = ProductQuerySet.as_manager()
 
     def __str__(self):
         return self.name

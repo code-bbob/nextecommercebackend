@@ -1184,3 +1184,73 @@ class HiddenProductTests(TestCase):
         self.assertEqual(r.status_code, 200, r.data)
         self.hidden.refresh_from_db()
         self.assertFalse(self.hidden.hidden)
+
+
+class ProductPackTests(TestCase):
+    """export_products -> append_products into a database that numbers its rows differently."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.pack = self.dir / 'packs' / 'mics.json'
+        cat = Category.objects.create(name='Accessories')
+        PredefinedAttribute.objects.create(category=cat, key='Warranty')
+        brand = Brand.objects.create(name='DJI')
+        brand.category.add(cat)
+        self.p = Product.objects.create(
+            name='DJI Mic', price=12500, category=cat, brand=brand, description='<p>Mic</p>', hidden=True,
+            sub_category=SubCategory.objects.create(name='Mics', category=cat),
+            series=Series.objects.create(name='Mini', brand=brand, category=cat),
+        )
+        self.p.attributes.all().delete()
+        ProductAttribute.objects.create(product=self.p, attribute='Range', value='400 m')
+        Color.objects.create(product=self.p, name='White')
+        black = Color.objects.create(product=self.p, name='Black', hex='#000000')
+        Variant.objects.create(product=self.p, name='Dual', additional_price=5500)
+        ProductImage.objects.create(product=self.p, image='shop/images/mic.jpg', color=black, position=3)
+        call_command('export_products', 'dji-mic', '-o', str(self.pack), stdout=StringIO())
+
+    def append(self, *args):
+        out = StringIO()
+        call_command('append_products', str(self.pack), *args, stdout=out)
+        return out.getvalue()
+
+    def other_database(self):
+        for model in (Product, Series, SubCategory, Brand, PredefinedAttribute, Category):
+            model.objects.all().delete()
+        # Unrelated rows, and the same category under another id and letter case
+        Category.objects.create(name='Laptop')
+        cat = Category.objects.create(name='accessories')
+        PredefinedAttribute.objects.create(category=cat, key='Warranty')
+        Brand.objects.create(name='Acer')
+        return cat
+
+    def test_adds_everything_and_keeps_existing_rows(self):
+        cat = self.other_database()
+        self.append()
+        p = Product.objects.get()
+        self.assertEqual((p.pk, p.price, p.hidden, p.category, p.brand.name, p.sub_category.name, p.series.name),
+                         ('dji-mic', 12500, True, cat, 'DJI', 'Mics', 'Mini'))
+        self.assertEqual(list(p.attributes.values_list('attribute', 'value')), [('Range', '400 m')])
+        self.assertEqual(list(p.images.values_list('image', 'position', 'color__name')), [('shop/images/mic.jpg', 3, 'Black')])
+        self.assertEqual(p.variants.get().additional_price, 5500)
+        self.assertEqual(sorted(Category.objects.values_list('name', flat=True)), ['Laptop', 'accessories'])
+        self.assertTrue(Brand.objects.filter(name='Acer').exists())
+
+    def test_existing_product_is_left_alone(self):
+        Product.objects.update(price=999)
+        self.assertIn('0 added, 1 skipped', self.append())
+        self.p.refresh_from_db()
+        self.assertEqual((self.p.price, self.p.images.count(), self.p.attributes.count()), (999, 1, 1))
+
+    def test_dry_run_saves_nothing(self):
+        self.other_database()
+        self.assertIn('Added dji-mic', self.append('--dry-run'))
+        self.assertFalse(Product.objects.exists() or Brand.objects.filter(name='DJI').exists())
+
+    def test_bad_input_is_refused(self):
+        with self.assertRaises(CommandError):
+            call_command('export_products', 'nope', '-o', str(self.pack), stdout=StringIO())
+        self.pack.write_text('[]')
+        with self.assertRaises(CommandError):
+            self.append()

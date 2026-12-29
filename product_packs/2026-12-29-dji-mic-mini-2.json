@@ -1,0 +1,185 @@
+{
+  "version": 1,
+  "products": [
+    {
+      "fields": {
+        "product_id": "dji-mic-mini-2-wireless-mic-1-mic-1-receiver",
+        "name": "DJI Mic Mini 2 Wireless Mic (1 Mic + 1 Receiver)",
+        "seo_friendly_name": null,
+        "emi": false,
+        "deal": false,
+        "old_price": null,
+        "before_deal_price": null,
+        "price": 12500,
+        "description": "<p>The DJI Mic Mini 2 is a small clip-on wireless microphone for vlogs, interviews, reels and online classes. This set has one microphone (transmitter) and one receiver, for recording one person.</p>\n<ul>\n<li>1 microphone (transmitter) and 1 receiver</li>\n<li>Microphone weighs about 11 g, without the clip and magnet</li>\n<li>48kHz, 24-bit audio</li>\n<li>Two-level noise cancelling</li>\n<li>Three voice tone presets: Regular, Rich and Bright</li>\n<li>Five-level gain adjustment and automatic limiting</li>\n<li>Up to 11.5 hours on the microphone and 10.5 hours on the receiver</li>\n</ul>",
+        "meta_description": "DJI Mic Mini 2 wireless microphone with 1 mic and 1 receiver. 48kHz 24-bit audio, noise cancelling and up to 11.5 hours of battery. See price in Nepal.",
+        "meta_keywords": "",
+        "published_date": "2026-12-28",
+        "is_available": true,
+        "in_stock": true,
+        "trending": false,
+        "best_seller": false,
+        "featured": false,
+        "hidden": false
+      },
+      "category": "Accessories",
+      "sub_category": null,
+      "brand": "DJI",
+      "series": null,
+      "series_category": null,
+      "colors": [],
+      "variants": [],
+      "specs": [
+        {
+          "attribute": "Model",
+          "value": "DJI Mic Mini 2"
+        },
+        {
+          "attribute": "Set",
+          "value": "1 microphone (transmitter), 1 receiver"
+        },
+        {
+          "attribute": "Transmitter Weight",
+          "value": "Approx. 11 g (without clip and magnet)"
+        },
+        {
+          "attribute": "Receiver Weight",
+          "value": "Approx. 17.8 g"
+        },
+        {
+          "attribute": "Audio",
+          "value": "48kHz, 24-bit"
+        },
+        {
+          "attribute": "Polar Pattern",
+          "value": "Omnidirectional"
+        },
+        {
+          "attribute": "Noise Cancelling",
+          "value": "2 levels"
+        },
+        {
+          "attribute": "Voice Tone Presets",
+          "value": "Regular, Rich, Bright"
+        },
+        {
+          "attribute": "Gain",
+          "value": "5-level adjustment, automatic limiting"
+        },
+        {
+          "attribute": "Max SPL",
+          "value": "120 dB"
+        },
+        {
+          "attribute": "Bluetooth",
+          "value": "5.3"
+        },
+        {
+          "attribute": "Battery Life",
+          "value": "Microphone up to 11.5 hours, receiver up to 10.5 hours"
+        }
+      ],
+      "images": [
+        {
+          "image": "shop/images/dji-mic-mini-2-single-1.jpg",
+          "position": 1,
+          "color": null
+        }
+      ]
+    },
+    {
+      "fields": {
+        "product_id": "dji-mic-mini-2-wireless-mic-2-mics-charging-case",
+        "name": "DJI Mic Mini 2 Wireless Mic (2 Mics + Charging Case)",
+        "seo_friendly_name": null,
+        "emi": false,
+        "deal": false,
+        "old_price": null,
+        "before_deal_price": null,
+        "price": 18000,
+        "description": "<p>The DJI Mic Mini 2 is a small clip-on wireless microphone for vlogs, interviews, podcasts and reels. This set has two microphones (transmitters), one receiver and a charging case, for recording two people at once.</p>\n<ul>\n<li>2 microphones (transmitters), 1 receiver and a charging case</li>\n<li>Each microphone weighs about 11 g, without the clip and magnet</li>\n<li>48kHz, 24-bit audio</li>\n<li>Two-level noise cancelling</li>\n<li>Three voice tone presets: Regular, Rich and Bright</li>\n<li>Five-level gain adjustment and automatic limiting</li>\n<li>Up to 11.5 hours on the microphones, and up to 48 hours in total with the charging case</li>\n<li>Range up to 400 m in open areas without interference</li>\n</ul>",
+        "meta_description": "DJI Mic Mini 2 wireless microphone with 2 mics, receiver and charging case. 48kHz 24-bit audio, noise cancelling, up to 48 hours of battery. See price in Nepal.",
+        "meta_keywords": "",
+        "published_date": "2026-12-28",
+        "is_available": true,
+        "in_stock": true,
+        "trending": false,
+        "best_seller": false,
+        "featured": false,
+        "hidden": false
+      },
+      "category": "Accessories",
+      "sub_category": null,
+      "brand": "DJI",
+      "series": null,
+      "series_category": null,
+      "colors": [],
+      "variants": [],
+      "specs": [
+        {
+          "attribute": "Model",
+          "value": "DJI Mic Mini 2"
+        },
+        {
+          "attribute": "Set",
+          "value": "2 microphones (transmitters), 1 receiver, charging case"
+        },
+        {
+          "attribute": "Transmitter Weight",
+          "value": "Approx. 11 g (without clip and magnet)"
+        },
+        {
+          "attribute": "Receiver Weight",
+          "value": "Approx. 17.8 g"
+        },
+        {
+          "attribute": "Audio",
+          "value": "48kHz, 24-bit"
+        },
+        {
+          "attribute": "Polar Pattern",
+          "value": "Omnidirectional"
+        },
+        {
+          "attribute": "Noise Cancelling",
+          "value": "2 levels"
+        },
+        {
+          "attribute": "Voice Tone Presets",
+          "value": "Regular, Rich, Bright"
+        },
+        {
+          "attribute": "Gain",
+          "value": "5-level adjustment, automatic limiting"
+        },
+        {
+          "attribute": "Max SPL",
+          "value": "120 dB"
+        },
+        {
+          "attribute": "Bluetooth",
+          "value": "5.3"
+        },
+        {
+          "attribute": "Battery Life",
+          "value": "Microphone up to 11.5 hours, receiver up to 10.5 hours, up to 48 hours with charging case"
+        },
+        {
+          "attribute": "Range",
+          "value": "Up to 400 m (open area, no interference)"
+        },
+        {
+          "attribute": "Charging Case",
+          "value": "1950 mAh, approx. 159.3 g"
+        }
+      ],
+      "images": [
+        {
+          "image": "shop/images/dji-mic-mini-2-dual-1.jpg",
+          "position": 1,
+          "color": null
+        }
+      ]
+    }
+  ]
+}

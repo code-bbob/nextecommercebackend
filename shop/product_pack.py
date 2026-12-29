@@ -68,8 +68,11 @@ def _fix_sequences():
             cursor.execute(sql)
 
 
-def append(pack):
-    """Add the pack's new products, all or nothing. Returns (added ids, skipped ids, created parents)."""
+def append(pack, update_photos=False):
+    """Add the pack's new products, all or nothing. Returns (added ids, already there ids, created parents).
+
+    With ``update_photos``, products already there get the pack's photos in place of their own; nothing else changes.
+    """
     if not isinstance(pack, dict) or pack.get('version') != VERSION or not isinstance(pack.get('products'), list):
         raise PackError('Not a product pack made by export_products')
     known = {f.name for f in plain_fields()}
@@ -86,7 +89,10 @@ def append(pack):
                 unknown = set(fields) - known
                 if unknown:
                     raise PackError(f'{pid} has fields this database lacks ({", ".join(sorted(unknown))}): update the backend first')
-                if Product.objects.filter(pk=pid).exists():
+                existing = Product.objects.filter(pk=pid).first()
+                if existing:
+                    if update_photos and item['images']:
+                        _replace_photos(existing, item)
                     skipped.append(pid)
                     continue
                 _add(item, created)
@@ -113,6 +119,16 @@ def _add(item, created):
         Variant.objects.create(product=product, **v)
     for s in item['specs']:
         ProductAttribute.objects.create(product=product, **s)
+    _add_photos(product, item, colors)
+
+
+def _add_photos(product, item, colors):
+    """``colors`` matches the pack's "colors" by place."""
     for i in item['images']:
         ProductImage.objects.create(product=product, image=i['image'], position=i['position'],
                                     color=None if i['color'] is None else colors[i['color']])
+
+
+def _replace_photos(product, item):
+    product.images.all().delete()
+    _add_photos(product, item, [product.colors.filter(name__iexact=c['name']).first() for c in item['colors']])

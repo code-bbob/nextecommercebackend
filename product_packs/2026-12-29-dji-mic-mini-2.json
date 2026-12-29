@@ -81,8 +81,18 @@
       ],
       "images": [
         {
-          "image": "shop/images/dji-mic-mini-2-single-1.jpg",
+          "image": "shop/images/dji-mic-mini-2-1tx-1rx-1.jpg",
           "position": 1,
+          "color": null
+        },
+        {
+          "image": "shop/images/dji-mic-mini-2-1tx-1rx-2.jpg",
+          "position": 2,
+          "color": null
+        },
+        {
+          "image": "shop/images/dji-mic-mini-2-1tx-1rx-3.jpg",
+          "position": 3,
           "color": null
         }
       ]
@@ -175,8 +185,28 @@
       ],
       "images": [
         {
-          "image": "shop/images/dji-mic-mini-2-dual-1.jpg",
+          "image": "shop/images/dji-mic-mini-2-2tx-1rx-case-1.jpg",
           "position": 1,
+          "color": null
+        },
+        {
+          "image": "shop/images/dji-mic-mini-2-2tx-1rx-case-2.jpg",
+          "position": 2,
+          "color": null
+        },
+        {
+          "image": "shop/images/dji-mic-mini-2-2tx-1rx-case-3.jpg",
+          "position": 3,
+          "color": null
+        },
+        {
+          "image": "shop/images/dji-mic-mini-2-2tx-1rx-case-4.jpg",
+          "position": 4,
+          "color": null
+        },
+        {
+          "image": "shop/images/dji-mic-mini-2-2tx-1rx-case-5.jpg",
+          "position": 5,
           "color": null
         }
       ]

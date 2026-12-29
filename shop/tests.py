@@ -1243,6 +1243,16 @@ class ProductPackTests(TestCase):
         self.p.refresh_from_db()
         self.assertEqual((self.p.price, self.p.images.count(), self.p.attributes.count()), (999, 1, 1))
 
+    def test_update_photos_changes_only_photos(self):
+        Product.objects.update(price=999)
+        self.p.images.all().delete()
+        ProductImage.objects.create(product=self.p, image='shop/images/old.jpg')
+        for _ in range(2):  # twice gives the same result
+            self.assertIn('0 added, 1 with new photos', self.append('--update-photos'))
+        self.p.refresh_from_db()
+        self.assertEqual(list(self.p.images.values_list('image', 'color__name')), [('shop/images/mic.jpg', 'Black')])
+        self.assertEqual((self.p.price, self.p.attributes.count(), self.p.colors.count()), (999, 1, 2))
+
     def test_dry_run_saves_nothing(self):
         self.other_database()
         self.assertIn('Added dji-mic', self.append('--dry-run'))

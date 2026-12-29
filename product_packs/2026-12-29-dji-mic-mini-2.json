@@ -94,6 +94,11 @@
           "image": "shop/images/dji-mic-mini-2-1tx-1rx-3.jpg",
           "position": 3,
           "color": null
+        },
+        {
+          "image": "shop/images/dji-mic-mini-2-1tx-1rx-box.jpg",
+          "position": 4,
+          "color": null
         }
       ]
     },
@@ -207,6 +212,11 @@
         {
           "image": "shop/images/dji-mic-mini-2-2tx-1rx-case-5.jpg",
           "position": 5,
+          "color": null
+        },
+        {
+          "image": "shop/images/dji-mic-mini-2-2tx-1rx-case-box.jpg",
+          "position": 6,
           "color": null
         }
       ]
